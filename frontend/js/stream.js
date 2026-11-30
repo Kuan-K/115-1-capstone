@@ -17,6 +17,10 @@ const chatFeedback = document.getElementById("chatFeedback");
 const chatForm = document.getElementById("chatForm");
 const chatInput = document.getElementById("chatInput");
 const chatSendBtn = document.getElementById("chatSendBtn");
+const giftToggleBtn = document.getElementById("giftToggleBtn");
+const giftPanel = document.getElementById("giftPanel");
+const giftGrid = document.getElementById("giftGrid");
+const giftOverlay = document.getElementById("giftOverlay");
 
 let room = null;
 let roomDetails = null;
@@ -31,6 +35,7 @@ let chatReconnectTimer = null;
 let chatReconnectAttempts = 0;
 let chatStopped = false;
 const chatMessageIds = new Set();
+let giftCatalog = [];
 
 async function requestJson(path, options = {}) {
     const response = await fetch(path, {
@@ -76,6 +81,76 @@ function showChatFeedback(message, isError = false) {
 function setChatInputEnabled(enabled) {
     chatInput.disabled = !enabled;
     chatSendBtn.disabled = !enabled;
+    giftToggleBtn.disabled = !enabled || giftCatalog.length === 0;
+}
+
+const giftOverlayManager = new window.GiftOverlayManager(
+    giftOverlay,
+    () => showChatFeedback(
+        "Gift animation queue is full. This gift was not shown on this device.",
+        true
+    )
+);
+
+function renderGiftCatalog(gifts) {
+    giftCatalog = gifts;
+    giftGrid.replaceChildren();
+
+    for (const gift of gifts) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "gift-choice";
+        button.setAttribute(
+            "aria-label",
+            `Send ${gift.name}, display price ${gift.display_price}`
+        );
+
+        const icon = document.createElement("span");
+        icon.className = "gift-choice-icon";
+        icon.textContent = gift.icon;
+        icon.setAttribute("aria-hidden", "true");
+
+        const name = document.createElement("span");
+        name.className = "gift-choice-name";
+        name.textContent = gift.name;
+
+        const price = document.createElement("span");
+        price.className = "gift-choice-price";
+        price.textContent = String(gift.display_price);
+
+        button.append(icon, name, price);
+        button.addEventListener("click", () => sendGift(gift));
+        giftGrid.append(button);
+    }
+
+    giftToggleBtn.disabled = (
+        giftCatalog.length === 0
+        || !roomIsLive
+        || !chatSocket
+        || chatSocket.readyState !== WebSocket.OPEN
+    );
+}
+
+async function loadGiftCatalog() {
+    const gifts = await requestJson("/api/gifts");
+    renderGiftCatalog(gifts);
+}
+
+function sendGift(gift) {
+    if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN) {
+        showChatFeedback("Chat is reconnecting. Please try again.", true);
+        return;
+    }
+
+    const data = { gift_id: gift.id };
+    if (window.crypto?.randomUUID) {
+        data.request_id = window.crypto.randomUUID();
+    }
+    chatSocket.send(JSON.stringify({
+        type: "gift.send",
+        data
+    }));
+    showChatFeedback("");
 }
 
 function renderChatMessage(message) {
@@ -139,6 +214,7 @@ function stopChat(message) {
     clearTimeout(chatReconnectTimer);
     chatReconnectTimer = null;
     setChatInputEnabled(false);
+    giftOverlayManager.clear();
     setChatStatus(message, "ended");
     if (chatSocket && chatSocket.readyState < WebSocket.CLOSING) {
         chatSocket.close();
@@ -200,6 +276,8 @@ function connectChat() {
 
         if (payload.type === "chat.message") {
             renderChatMessage(payload);
+        } else if (payload.type === "gift.received") {
+            giftOverlayManager.enqueue(payload.data);
         } else if (payload.type === "stream.ended") {
             stopChat("This stream has ended.");
         } else if (payload.type === "error") {
@@ -380,6 +458,7 @@ async function loadRoom() {
         : "Join stream";
     connectBtn.disabled = false;
     await loadChatHistory();
+    await loadGiftCatalog();
 
     if (roomIsLive) {
         connectChat();
@@ -597,10 +676,16 @@ microphoneBtn.addEventListener("click", () => {
 });
 endStreamBtn.addEventListener("click", () => endStream());
 chatForm.addEventListener("submit", sendChatMessage);
+giftToggleBtn.addEventListener("click", () => {
+    const expanded = giftToggleBtn.getAttribute("aria-expanded") === "true";
+    giftPanel.hidden = expanded;
+    giftToggleBtn.setAttribute("aria-expanded", String(!expanded));
+});
 window.addEventListener("pagehide", () => {
     chatStopped = true;
     clearTimeout(chatReconnectTimer);
     chatSocket?.close();
+    giftOverlayManager.destroy();
 });
 
 loadRoom()

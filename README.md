@@ -39,3 +39,16 @@ available at <http://127.0.0.1:8000/api/health>.
 - Logout and stream end close associated WebSocket connections. The in-memory
   connection manager and rate limiter are designed for the current single
   Uvicorn worker.
+
+## Virtual gifts
+
+- `GET /api/gifts` returns the authenticated, server-owned 10-item gift catalog.
+- Send `{"type":"gift.send","data":{"gift_id":2,"request_id":"<uuid>"}}` over the
+  existing stream WebSocket. The server validates the session, active stream,
+  catalog ID, and rate limit; `request_id` makes retries idempotent.
+- `gift.received` events are persisted in the additive `gift_events` table and
+  broadcast only to that stream. Gift display prices are informational only;
+  this project does not implement balances or payments.
+- The shared frontend has a gift picker beside Send and a two-slot FIFO
+  animation overlay above the player. Each animation remains for five seconds
+  and fades over 0.4 seconds.

@@ -1,7 +1,7 @@
 import asyncio
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import hashlib
 import json
@@ -12,8 +12,9 @@ import secrets
 import sqlite3
 import time
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+from backend.gifts import GIFT_CATALOG, GIFTS_BY_ID
 from fastapi import (
     Depends,
     FastAPI,
@@ -123,6 +124,23 @@ def initialize_database():
 
         CREATE INDEX IF NOT EXISTS idx_messages_stream_id_id
             ON messages(stream_id, id);
+
+        CREATE TABLE IF NOT EXISTS gift_events (
+            event_id TEXT PRIMARY KEY,
+            stream_id INTEGER NOT NULL,
+            sender_id INTEGER NOT NULL,
+            gift_id INTEGER NOT NULL,
+            request_id TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(stream_id, sender_id, request_id),
+            FOREIGN KEY (stream_id)
+                REFERENCES stream_rooms(id) ON DELETE CASCADE,
+            FOREIGN KEY (sender_id)
+                REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_gift_events_stream_created
+            ON gift_events(stream_id, created_at);
         """)
 
 
@@ -259,6 +277,7 @@ class ConnectionManager:
         self.stream_by_connection: dict[WebSocket, int] = {}
         self.session_by_connection: dict[WebSocket, str] = {}
         self.message_times: dict[int, deque[float]] = {}
+        self.gift_times: dict[int, deque[float]] = {}
 
     async def connect(
         self,
@@ -298,6 +317,20 @@ class ConnectionManager:
         if timestamps and now - timestamps[-1] < 1:
             return False
         if len(timestamps) >= 5:
+            return False
+
+        timestamps.append(now)
+        return True
+
+    def allow_gift(self, user_id: int):
+        now = time.monotonic()
+        timestamps = self.gift_times.setdefault(user_id, deque())
+        while timestamps and now - timestamps[0] >= 10:
+            timestamps.popleft()
+
+        if timestamps and now - timestamps[-1] < 0.5:
+            return False
+        if len(timestamps) >= 10:
             return False
 
         timestamps.append(now)
@@ -404,6 +437,73 @@ def create_chat_message(stream_id: int, user_id: int, content: str):
     }
 
 
+def create_gift_event(
+    stream_id: int,
+    user_id: int,
+    gift_id: int,
+    request_id: str | None,
+):
+    gift = GIFTS_BY_ID[gift_id]
+    event_id = str(uuid4())
+    created_at = datetime.now(timezone.utc).isoformat(
+        timespec="milliseconds"
+    ).replace("+00:00", "Z")
+
+    with get_connection() as conn:
+        cursor = conn.execute("""
+            INSERT INTO gift_events
+                (event_id, stream_id, sender_id, gift_id, request_id, created_at)
+            SELECT ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+                SELECT 1 FROM stream_rooms
+                WHERE id = ? AND status = 'live'
+            )
+            ON CONFLICT(stream_id, sender_id, request_id) DO NOTHING
+        """, (
+            event_id,
+            stream_id,
+            user_id,
+            gift_id,
+            request_id,
+            created_at,
+            stream_id,
+        ))
+        if cursor.rowcount == 0:
+            if not room_is_live(stream_id):
+                return None, False
+            existing = conn.execute("""
+                SELECT event_id, stream_id, sender_id, gift_id, created_at
+                FROM gift_events
+                WHERE stream_id = ? AND sender_id = ? AND request_id = ?
+            """, (stream_id, user_id, request_id)).fetchone()
+            if existing is None:
+                return None, False
+            return {
+                **dict(existing),
+                "gift_name": GIFTS_BY_ID[existing["gift_id"]].name,
+                "gift_icon": GIFTS_BY_ID[existing["gift_id"]].icon,
+            }, False
+
+    return {
+        "event_id": event_id,
+        "stream_id": stream_id,
+        "sender_id": user_id,
+        "gift_id": gift_id,
+        "gift_name": gift.name,
+        "gift_icon": gift.icon,
+        "created_at": created_at,
+    }, True
+
+
+def gift_request_exists(stream_id: int, user_id: int, request_id: str):
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT 1 FROM gift_events
+            WHERE stream_id = ? AND sender_id = ? AND request_id = ?
+        """, (stream_id, user_id, request_id)).fetchone()
+    return row is not None
+
+
 # ========== Website routes ==========
 
 @app.get("/")
@@ -440,6 +540,16 @@ def api_status():
         "status": "running",
         "message": "FastAPI backend is working"
     }
+
+
+@app.get("/api/gifts")
+def list_gifts(_=Depends(current_user)):
+    return [{
+        "id": gift.id,
+        "name": gift.name,
+        "icon": gift.icon,
+        "display_price": gift.display_price,
+    } for gift in GIFT_CATALOG]
 
 
 # ========== Register ==========
@@ -845,7 +955,82 @@ async def stream_websocket(websocket: WebSocket, stream_id: int):
                 })
                 continue
 
-            if not isinstance(event, dict) or event.get("type") != "chat.send":
+            if not isinstance(event, dict):
+                await websocket.send_json({
+                    "type": "error",
+                    "code": "unsupported_event",
+                    "message": "Unsupported event type",
+                })
+                continue
+
+            if event.get("type") == "gift.send":
+                data = event.get("data")
+                gift_id = data.get("gift_id") if isinstance(data, dict) else None
+                if type(gift_id) is not int or gift_id not in GIFTS_BY_ID:
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "invalid_gift",
+                        "message": "Choose a gift from the available catalog",
+                    })
+                    continue
+
+                request_id = data.get("request_id")
+                if request_id is not None:
+                    if not isinstance(request_id, str):
+                        await websocket.send_json({
+                            "type": "error",
+                            "code": "invalid_request_id",
+                            "message": "Gift request ID must be a UUID",
+                        })
+                        continue
+                    try:
+                        request_id = str(UUID(request_id))
+                    except ValueError:
+                        await websocket.send_json({
+                            "type": "error",
+                            "code": "invalid_request_id",
+                            "message": "Gift request ID must be a UUID",
+                        })
+                        continue
+
+                    if gift_request_exists(
+                        stream_id,
+                        user["id"],
+                        request_id,
+                    ):
+                        continue
+
+                if not connection_manager.allow_gift(user["id"]):
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "rate_limited",
+                        "message": "Please wait before sending another gift",
+                    })
+                    continue
+
+                gift_event, is_new = create_gift_event(
+                    stream_id,
+                    user["id"],
+                    gift_id,
+                    request_id,
+                )
+                if gift_event is None:
+                    await websocket.close(
+                        code=4409,
+                        reason="Stream ended"
+                    )
+                    return
+                if is_new:
+                    await connection_manager.broadcast(stream_id, {
+                        "type": "gift.received",
+                        "data": {
+                            **gift_event,
+                            "sender_name": user["username"],
+                        },
+                    })
+                continue
+
+            if event.get("type") != "chat.send":
                 await websocket.send_json({
                     "type": "error",
                     "code": "unsupported_event",
