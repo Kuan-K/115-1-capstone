@@ -896,7 +896,7 @@ async def stream_websocket(websocket: WebSocket, stream_id: int):
 
     with get_connection() as conn:
         room = conn.execute(
-            "SELECT status FROM stream_rooms WHERE id = ?",
+            "SELECT status, host_user_id FROM stream_rooms WHERE id = ?",
             (stream_id,)
         ).fetchone()
 
@@ -971,6 +971,14 @@ async def stream_websocket(websocket: WebSocket, stream_id: int):
                         "type": "error",
                         "code": "invalid_gift",
                         "message": "Choose a gift from the available catalog",
+                    })
+                    continue
+
+                if room["host_user_id"] == user["id"]:
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "host_cannot_gift",
+                        "message": "Streamers cannot send gifts in their own stream",
                     })
                     continue
 

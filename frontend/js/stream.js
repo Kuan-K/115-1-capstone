@@ -21,6 +21,8 @@ const giftToggleBtn = document.getElementById("giftToggleBtn");
 const giftPanel = document.getElementById("giftPanel");
 const giftGrid = document.getElementById("giftGrid");
 const giftOverlay = document.getElementById("giftOverlay");
+const streamMain = document.querySelector(".stream-main");
+const streamRoomLayout = document.querySelector(".stream-room-layout");
 
 let room = null;
 let roomDetails = null;
@@ -81,7 +83,12 @@ function showChatFeedback(message, isError = false) {
 function setChatInputEnabled(enabled) {
     chatInput.disabled = !enabled;
     chatSendBtn.disabled = !enabled;
-    giftToggleBtn.disabled = !enabled || giftCatalog.length === 0;
+    giftToggleBtn.disabled = (
+        !enabled
+        || !roomIsLive
+        || roomDetails?.role !== "viewer"
+        || giftCatalog.length === 0
+    );
 }
 
 const giftOverlayManager = new window.GiftOverlayManager(
@@ -123,9 +130,10 @@ function renderGiftCatalog(gifts) {
         giftGrid.append(button);
     }
 
+    giftToggleBtn.hidden = roomDetails?.role !== "viewer";
     giftToggleBtn.disabled = (
-        giftCatalog.length === 0
-        || !roomIsLive
+        !roomIsLive
+        || roomDetails?.role !== "viewer"
         || !chatSocket
         || chatSocket.readyState !== WebSocket.OPEN
     );
@@ -214,6 +222,10 @@ function stopChat(message) {
     clearTimeout(chatReconnectTimer);
     chatReconnectTimer = null;
     setChatInputEnabled(false);
+    giftPanel.hidden = true;
+    giftToggleBtn.setAttribute("aria-expanded", "false");
+    streamRoomLayout.classList.remove("gift-panel-open");
+    streamMain.classList.remove("gift-panel-open");
     giftOverlayManager.clear();
     setChatStatus(message, "ended");
     if (chatSocket && chatSocket.readyState < WebSocket.CLOSING) {
@@ -680,6 +692,8 @@ giftToggleBtn.addEventListener("click", () => {
     const expanded = giftToggleBtn.getAttribute("aria-expanded") === "true";
     giftPanel.hidden = expanded;
     giftToggleBtn.setAttribute("aria-expanded", String(!expanded));
+    streamRoomLayout.classList.toggle("gift-panel-open", !expanded);
+    streamMain.classList.toggle("gift-panel-open", !expanded);
 });
 window.addEventListener("pagehide", () => {
     chatStopped = true;

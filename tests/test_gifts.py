@@ -117,6 +117,14 @@ class GiftSystemTests(unittest.TestCase):
             self.websocket(self.viewer_token, self.live_stream_id) as viewer,
             self.websocket(self.other_token, self.other_stream_id) as other,
         ):
+            host.send_json({
+                "type": "gift.send",
+                "data": {"gift_id": 2},
+            })
+            self_gift_error = host.receive_json()
+            self.assertEqual(self_gift_error["type"], "error")
+            self.assertEqual(self_gift_error["code"], "host_cannot_gift")
+
             viewer.send_json({
                 "type": "gift.send",
                 "data": {

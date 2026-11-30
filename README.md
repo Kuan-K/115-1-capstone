@@ -49,6 +49,9 @@ available at <http://127.0.0.1:8000/api/health>.
 - `gift.received` events are persisted in the additive `gift_events` table and
   broadcast only to that stream. Gift display prices are informational only;
   this project does not implement balances or payments.
-- The shared frontend has a gift picker beside Send and a two-slot FIFO
-  animation overlay above the player. Each animation remains for five seconds
-  and fades over 0.4 seconds.
+- Viewers can open a gift picker beside Send; it appears in a separate right
+  column on wide screens and below chat on narrower screens. Stream hosts
+  cannot send gifts to their own stream.
+- The shared player overlay has left and right regions with up to five gifts
+  each, then a bounded FIFO queue. Each gift shows its icon and sender name,
+  remains for five seconds, and fades over 0.4 seconds.

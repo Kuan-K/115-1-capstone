@@ -5,7 +5,7 @@
     <meta name="viewport"
           content="width=device-width, initial-scale=1.0">
     <title>Live Room | Capstone Live</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=5">
+    <link rel="stylesheet" href="/static/css/style.css?v=6">
 </head>
 <body>
 
@@ -93,25 +93,26 @@
                        autocomplete="off"
                        placeholder="Write a message..."
                        disabled>
+                <button id="chatSendBtn"
+                        class="btn btn-primary"
+                        type="submit"
+                        disabled>Send</button>
                 <button id="giftToggleBtn"
                         class="btn btn-outline gift-toggle"
                         type="button"
                         aria-expanded="false"
                         aria-controls="giftPanel"
                         aria-label="Toggle gift panel"
+                        hidden
                         disabled>🎁</button>
-                <button id="chatSendBtn"
-                        class="btn btn-primary"
-                        type="submit"
-                        disabled>Send</button>
-                <section id="giftPanel"
-                         class="gift-panel"
-                         aria-label="Gift catalog"
-                         hidden>
-                    <h3>Send a gift</h3>
-                    <div id="giftGrid" class="gift-grid"></div>
-                </section>
             </form>
+        </aside>
+        <aside id="giftPanel"
+               class="gift-panel"
+               aria-label="Gift catalog"
+               hidden>
+            <h2>Send a gift</h2>
+            <div id="giftGrid" class="gift-grid"></div>
         </aside>
     </section>
 
@@ -119,7 +120,7 @@
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.23.0/dist/livekit-client.umd.min.js"></script>
-<script src="/static/js/gift-overlay.js?v=1"></script>
-<script src="/static/js/stream.js?v=6"></script>
+<script src="/static/js/gift-overlay.js?v=2"></script>
+<script src="/static/js/stream.js?v=7"></script>
 </body>
 </html>

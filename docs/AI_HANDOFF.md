@@ -22,12 +22,16 @@
 - `gift_events` is additive and does not rewrite existing user, session, stream,
   or message records. Gift prices are display-only; there is no wallet,
   deduction, payment, or billing flow.
-- `frontend/js/gift-overlay.js` owns the two-slot scheduler, bounded FIFO queue,
+- `frontend/js/gift-overlay.js` owns the two-region scheduler (up to five
+  animations per region), bounded FIFO queue,
   timer cleanup, duplicate-event suppression, and the 5-second display plus
   0.4-second fade. Queue overflow is reported to the viewer instead of silently
   dropping the animation.
-- The gift panel is part of the existing chat form. The gift toggle opens or
-  closes it; choosing a gift sends it through the existing WebSocket.
+- The gift panel is separate from the chat form: it occupies a right column on
+  wide screens and moves below chat on narrower screens. The toggle is beside
+  Send, and is hidden from the stream host.
+- The backend rejects gifts sent by the host of the current stream; the host
+  still receives viewers' gift events and animations.
 
 ## Validation
 

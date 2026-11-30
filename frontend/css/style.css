@@ -254,6 +254,7 @@ button { cursor: pointer; }
 .feature-card h3 { color: #c7b2ff; margin: 0 0 13px; font-size: 18px; }
 .feature-card p { margin: 0; color: var(--muted); line-height: 1.65; font-size: 14px; }
 .stream-main { width: min(1180px, 100%); margin: 0 auto; padding: 42px 25px 70px; }
+.stream-main.gift-panel-open { width: min(1480px, 100%); }
 .stream-heading { margin-bottom: 22px; }
 .stream-heading h1 { margin: 10px 0; overflow-wrap: anywhere; }
 .stream-meta { color: var(--muted); }
@@ -264,6 +265,12 @@ button { cursor: pointer; }
   grid-template-columns: minmax(0, 1fr) minmax(280px, 350px);
   align-items: start;
   gap: 20px;
+}
+.stream-room-layout.gift-panel-open {
+  grid-template-columns:
+    minmax(0, 1fr)
+    minmax(280px, 350px)
+    minmax(280px, 320px);
 }
 .stream-video-column { min-width: 0; }
 .stream-stage {
@@ -322,7 +329,6 @@ button { cursor: pointer; }
 .chat-feedback { min-height: 18px; margin: 0; padding: 0 16px 8px; color: var(--muted); font-size: 12px; }
 .chat-feedback.error { color: #fda4af; }
 .chat-form {
-  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 8px;
@@ -339,18 +345,16 @@ button { cursor: pointer; }
 }
 .gift-toggle { min-width: 42px; padding: 8px 11px !important; font-size: 19px; }
 .gift-panel {
-  position: absolute;
-  z-index: 5;
-  right: 0;
-  bottom: calc(100% + 8px);
-  width: min(460px, calc(100vw - 32px));
+  min-width: 0;
+  width: 100%;
+  max-height: min(72vh, 720px);
+  overflow-y: auto;
   padding: 14px;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: #171927;
-  box-shadow: 0 12px 30px #00000070;
 }
-.gift-panel h3 { margin: 0 0 10px; font-size: 14px; }
+.gift-panel h2 { margin: 0 0 10px; font-size: 16px; }
 .gift-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -393,38 +397,39 @@ button { cursor: pointer; }
 }
 .gift-overlay-slot {
   position: absolute;
-  top: 20%;
-  width: 36%;
-  height: 44%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transform: translate(-50%, -50%);
+  top: 2%;
+  width: 45%;
+  height: 48%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(3, minmax(0, 1fr));
+  gap: clamp(2px, .5vw, 6px);
 }
-.gift-overlay-slot-left { left: 20%; }
-.gift-overlay-slot-right { left: 80%; }
+.gift-overlay-slot-left { left: 2%; }
+.gift-overlay-slot-right { left: 53%; }
 .gift-overlay-card {
-  width: 100%;
-  max-height: 100%;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
   overflow: hidden;
-  padding: 8px;
-  border: 1px solid #ffffff30;
-  border-radius: 13px;
-  background: #12111bcc;
+  gap: 2px;
+  padding: 2px;
   color: #fff;
   text-align: center;
-  text-shadow: 0 2px 6px #000;
-  box-shadow: 0 5px 18px #00000050;
   animation: gift-appear .45s ease-out both;
 }
-.gift-overlay-icon { font-size: clamp(1.5rem, 5vw, 3.5rem); line-height: 1; }
-.gift-overlay-name { max-width: 100%; overflow-wrap: anywhere; font-size: clamp(11px, 1.5vw, 15px); font-weight: 700; }
-.gift-overlay-sender { max-width: 100%; overflow-wrap: anywhere; color: #e2d7ff; font-size: clamp(10px, 1.3vw, 13px); }
+.gift-overlay-icon { font-size: clamp(1rem, 3vw, 2rem); line-height: 1; }
+.gift-overlay-sender {
+  max-width: 100%;
+  overflow: hidden;
+  color: #fff;
+  font-size: clamp(8px, 1vw, 12px);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .gift-overlay-card.is-exiting {
   animation: gift-disappear .4s ease-in forwards;
 }
@@ -530,8 +535,21 @@ button { cursor: pointer; }
   .auth-info p { margin-left: auto; margin-right: auto; }
   .feature-grid { grid-template-columns: 1fr; }
   .stream-room-layout { grid-template-columns: minmax(0, 1fr); }
+  .stream-room-layout.gift-panel-open { grid-template-columns: minmax(0, 1fr); }
+  .stream-room-layout.gift-panel-open .gift-panel { grid-column: 1; grid-row: auto; }
+  .stream-main.gift-panel-open { width: min(1180px, 100%); }
   .stream-stage { min-height: 230px; }
   .chat-panel { height: 420px; min-height: 320px; }
+}
+@media (min-width: 851px) and (max-width: 1100px) {
+  .stream-room-layout.gift-panel-open {
+    grid-template-columns: minmax(0, 1fr) minmax(280px, 350px);
+  }
+  .stream-room-layout.gift-panel-open .gift-panel {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .stream-main.gift-panel-open { width: min(1180px, 100%); }
 }
 @media (max-width: 550px) {
   .site-header { min-height: 74px; padding: 12px 14px; gap: 8px; }
