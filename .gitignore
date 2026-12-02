@@ -12,3 +12,4 @@ __pycache__/
 
 # Local database
 *.db
+/backend/data/avatars/

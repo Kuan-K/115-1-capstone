@@ -1,6 +1,7 @@
 const roomId = window.location.pathname.split("/").pop();
 const streamTitle = document.getElementById("streamTitle");
 const streamHost = document.getElementById("streamHost");
+const streamDescription = document.getElementById("streamDescription");
 const streamRole = document.getElementById("streamRole");
 const streamStatus = document.getElementById("streamStatus");
 const streamMessage = document.getElementById("streamMessage");
@@ -28,11 +29,28 @@ const leaderboardEntries = document.getElementById("leaderboardEntries");
 const streamMain = document.querySelector(".stream-main");
 const streamRoomLayout = document.querySelector(".stream-room-layout");
 const streamerUsername = document.getElementById("streamerUsername");
+const streamerAvatar = document.querySelector(".streamer-avatar");
 const viewerCount = document.getElementById("viewerCount");
 const liveDuration = document.getElementById("liveDuration");
 const subscribeBtn = document.getElementById("subscribeBtn");
 const giftSubsBtn = document.getElementById("giftSubsBtn");
 const shareStreamBtn = document.getElementById("shareStreamBtn");
+const subscribeDialog = document.getElementById("subscribeDialog");
+const subscribeForm = document.getElementById("subscribeForm");
+const subscribeStreamer = document.getElementById("subscribeStreamer");
+const subscribePrice = document.getElementById("subscribePrice");
+const subscribeBalance = document.getElementById("subscribeBalance");
+const subscribeFeedback = document.getElementById("subscribeFeedback");
+const confirmSubscribeBtn = document.getElementById("confirmSubscribeBtn");
+const cancelSubscribeBtn = document.getElementById("cancelSubscribeBtn");
+const editStreamInfoBtn = document.getElementById("editStreamInfoBtn");
+const streamInfoDialog = document.getElementById("streamInfoDialog");
+const streamInfoForm = document.getElementById("streamInfoForm");
+const streamInfoTitle = document.getElementById("streamInfoTitle");
+const streamInfoDescription = document.getElementById("streamInfoDescription");
+const streamInfoFeedback = document.getElementById("streamInfoFeedback");
+const saveStreamInfoBtn = document.getElementById("saveStreamInfoBtn");
+const cancelStreamInfoBtn = document.getElementById("cancelStreamInfoBtn");
 const giftSubsDialog = document.getElementById("giftSubsDialog");
 const giftSubsForm = document.getElementById("giftSubsForm");
 const giftSubsStreamer = document.getElementById("giftSubsStreamer");
@@ -65,6 +83,7 @@ let presenceTimer = null;
 let serverTimeOffsetMs = 0;
 let giftSubsRequestId = null;
 let giftSubsBatchId = null;
+let subscriptionRequestId = null;
 
 async function requestJson(path, options = {}) {
     const response = await fetch(path, {
@@ -92,10 +111,21 @@ async function requestJson(path, options = {}) {
     return data;
 }
 
-function setSubscriptionState(isSubscribed) {
+function setSubscriptionState(isSubscribed, expiresAt = null) {
     roomDetails.is_subscribed = isSubscribed;
-    subscribeBtn.textContent = isSubscribed ? "Subscribed" : "Subscribe";
+    subscribeBtn.textContent = isSubscribed
+        ? "Subscribed"
+        : `Subscribe · ${formatCoins(roomDetails.subscription_price)} / month`;
     subscribeBtn.disabled = isSubscribed;
+    const activeUntil = expiresAt ?? roomDetails.subscription_expires_at;
+    subscribeBtn.title = isSubscribed && Number.isSafeInteger(activeUntil)
+        ? `Active until ${new Date(activeUntil * 1000).toLocaleDateString()}`
+        : "";
+    roomDetails.subscription_expires_at = activeUntil;
+}
+
+function formatCoins(value) {
+    return new Intl.NumberFormat("en-US").format(value);
 }
 
 function renderViewerCount(count) {
@@ -129,6 +159,16 @@ function renderLiveDuration() {
     liveDuration.textContent = [hours, minutes, seconds]
         .map((value) => String(value).padStart(2, "0"))
         .join(":");
+    const now = Math.floor((Date.now() + serverTimeOffsetMs) / 1000);
+    for (const item of chatMessages.querySelectorAll(".chat-message")) {
+        const expiresAt = Number(item.dataset.subscriptionExpiresAt);
+        if (Number.isSafeInteger(expiresAt) && expiresAt <= now) {
+            const crown = item.querySelector(".chat-subscriber-crown");
+            if (crown) {
+                crown.hidden = true;
+            }
+        }
+    }
 }
 
 function startDurationClock() {
@@ -176,8 +216,14 @@ async function refreshViewerMetrics(confirmPresence = false) {
     renderViewerCount(result.viewer_count);
     updateServerClock(result.server_now);
     renderLiveDuration();
-    if (result.is_subscribed) {
-        setSubscriptionState(true);
+    setSubscriptionState(
+        result.is_subscribed,
+        result.subscription_expires_at
+    );
+    if (confirmPresence && result.gift_assigned) {
+        showMessage(
+            "You received a gifted subscription for one month. No Coins were charged."
+        );
     }
 }
 
@@ -224,22 +270,93 @@ function resetGiftSubsDialog(clearBatch = true) {
     confirmGiftSubsBtn.textContent = "Confirm";
 }
 
-async function subscribeToStreamer() {
-    subscribeBtn.disabled = true;
+async function openSubscriptionDialog() {
+    subscribeStreamer.textContent = roomDetails.host_username;
+    subscribePrice.textContent =
+        `${formatCoins(roomDetails.subscription_price)} Coins / month`;
+    subscribeBalance.textContent = "Loading…";
+    subscribeFeedback.textContent = "";
+    subscribeFeedback.classList.remove("error");
+    confirmSubscribeBtn.disabled = true;
+    subscribeDialog.showModal();
     try {
+        const wallet = await requestJson("/api/wallet/balance");
+        subscribeBalance.textContent = `${formatCoins(wallet.balance)} Coins`;
+        confirmSubscribeBtn.disabled = false;
+    } catch (error) {
+        subscribeBalance.textContent = "Unavailable";
+        subscribeFeedback.textContent = error.message;
+        subscribeFeedback.classList.add("error");
+    }
+}
+
+async function purchaseSubscription(event) {
+    event.preventDefault();
+    confirmSubscribeBtn.disabled = true;
+    subscribeFeedback.textContent = "";
+    subscribeFeedback.classList.remove("error");
+    try {
+        subscriptionRequestId = subscriptionRequestId || makeRequestId();
         const result = await requestJson(
             `/api/streamers/${roomDetails.host_user_id}/subscribe`,
             {
                 method: "POST",
                 headers: {
+                    "Content-Type": "application/json",
                     "X-Requested-With": "XMLHttpRequest"
-                }
+                },
+                body: JSON.stringify({
+                    request_id: subscriptionRequestId
+                })
             }
         );
-        setSubscriptionState(result.is_subscribed);
+        subscriptionRequestId = null;
+        window.WalletHeader.updateBalance(result.balance);
+        setSubscriptionState(result.is_subscribed, result.expires_at);
+        subscribeDialog.close();
+        showMessage(result.created
+            ? "Subscription is active for one month."
+            : "You are already subscribed to this channel.");
     } catch (error) {
-        subscribeBtn.disabled = false;
-        showMessage(error.message, true);
+        subscribeFeedback.textContent = error.message;
+        subscribeFeedback.classList.add("error");
+        confirmSubscribeBtn.disabled = false;
+    }
+}
+
+function updateStreamInformation(title, description) {
+    roomDetails.title = title;
+    roomDetails.description = description;
+    streamTitle.textContent = title;
+    streamDescription.textContent = description;
+    streamDescription.hidden = !description;
+}
+
+async function saveStreamInformation(event) {
+    event.preventDefault();
+    saveStreamInfoBtn.disabled = true;
+    streamInfoFeedback.textContent = "";
+    streamInfoFeedback.classList.remove("error");
+    try {
+        const result = await requestJson(`/api/rooms/${roomId}`, {
+            method: "PATCH",
+            headers: {
+                "Content-Type": "application/json",
+                "X-Requested-With": "XMLHttpRequest"
+            },
+            body: JSON.stringify({
+                title: streamInfoTitle.value,
+                description: streamInfoDescription.value
+            })
+        });
+        updateStreamInformation(result.title, result.description);
+        streamInfoDialog.close();
+        showMessage("Stream information updated.");
+    } catch (error) {
+        streamInfoFeedback.textContent = error.message;
+        streamInfoFeedback.classList.add("error");
+    } finally {
+        saveStreamInfoBtn.disabled = false;
     }
 }
 
@@ -454,12 +571,27 @@ function renderChatMessage(message) {
     const item = document.createElement("li");
     item.className = "chat-message";
     item.dataset.messageId = String(messageId);
+    item.dataset.userId = String(message.user_id);
+    item.dataset.subscriptionExpiresAt =
+        Number.isSafeInteger(message.subscription_expires_at)
+            ? String(message.subscription_expires_at)
+            : "";
 
     const header = document.createElement("div");
     header.className = "chat-message-header";
+    const avatar = document.createElement("span");
+    avatar.className = "avatar chat-message-avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    window.WalletHeader.setAvatar(avatar, message.avatar_url);
     const username = document.createElement("span");
     username.className = "chat-message-username";
     username.textContent = message.username;
+    const crown = document.createElement("span");
+    crown.className = "chat-subscriber-crown";
+    crown.textContent = "♛";
+    crown.title = "Channel subscriber";
+    crown.setAttribute("aria-label", "Channel subscriber");
+    crown.hidden = message.is_subscriber !== true;
 
     const timestamp = document.createElement("time");
     timestamp.className = "chat-message-time";
@@ -469,7 +601,7 @@ function renderChatMessage(message) {
         timestamp.textContent = new Date(createdAt * 1000)
             .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     }
-    header.append(username, timestamp);
+    header.append(avatar, username, crown, timestamp);
 
     const content = document.createElement("p");
     content.className = "chat-message-content";
@@ -481,6 +613,20 @@ function renderChatMessage(message) {
     );
     chatMessages.insertBefore(item, nextMessage || null);
     chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+
+function updateChatSubscriberState(userId, isSubscriber, expiresAt = null) {
+    for (const item of chatMessages.querySelectorAll(".chat-message")) {
+        if (Number(item.dataset.userId) !== userId) {
+            continue;
+        }
+        const crown = item.querySelector(".chat-subscriber-crown");
+        if (crown) {
+            crown.hidden = !isSubscriber;
+            item.dataset.subscriptionExpiresAt =
+                Number.isSafeInteger(expiresAt) ? String(expiresAt) : "";
+        }
+    }
 }
 
 function renderLeaderboard(entries) {
@@ -644,10 +790,27 @@ function connectChat() {
         } else if (payload.type === "subscription.updated") {
             if (
                 payload.data?.streamer_id === roomDetails?.host_user_id
+                && Number.isSafeInteger(payload.data?.subscriber_id)
+            ) {
+                updateChatSubscriberState(
+                    payload.data.subscriber_id,
+                    payload.data.is_subscribed === true,
+                    payload.data.expires_at
+                );
+            }
+            if (
+                payload.data?.streamer_id === roomDetails?.host_user_id
                 && payload.data?.subscriber_id === currentUser?.id
                 && payload.data?.is_subscribed === true
             ) {
-                setSubscriptionState(true);
+                setSubscriptionState(true, payload.data.expires_at);
+            }
+        } else if (payload.type === "stream.updated") {
+            if (payload.data?.stream_id === Number(roomId)) {
+                updateStreamInformation(
+                    payload.data.title,
+                    payload.data.description
+                );
             }
         } else if (payload.type === "gift_subscriptions.completed") {
             if (payload.data?.sender_user_id === currentUser?.id) {
@@ -880,17 +1043,24 @@ async function loadRoom() {
     roomDetails = await requestJson(`/api/rooms/${roomId}`);
     streamTitle.textContent = roomDetails.title;
     streamHost.textContent = `Streaming by ${roomDetails.host_username}`;
+    streamDescription.textContent = roomDetails.description || "";
+    streamDescription.hidden = !roomDetails.description;
     streamerUsername.textContent = roomDetails.host_username;
+    window.WalletHeader.setAvatar(streamerAvatar, roomDetails.host_avatar_url);
     streamRole.textContent = roomDetails.role === "host"
         ? "YOU ARE THE HOST"
         : "LIVE STREAM";
     roomIsLive = roomDetails.status === "live";
     subscribeBtn.hidden = roomDetails.role === "host";
     giftSubsBtn.hidden = roomDetails.role === "host" || !roomIsLive;
+    editStreamInfoBtn.hidden = roomDetails.role !== "host";
     giftSubsQuantity.max = String(
         roomDetails.max_gift_subscriptions_per_request
     );
-    setSubscriptionState(roomDetails.is_subscribed);
+    setSubscriptionState(
+        roomDetails.is_subscribed,
+        roomDetails.subscription_expires_at
+    );
     updateServerClock(roomDetails.server_now);
     startDurationClock();
     if (roomIsLive) {
@@ -1130,7 +1300,18 @@ microphoneBtn.addEventListener("click", () => {
 });
 endStreamBtn.addEventListener("click", () => endStream());
 chatForm.addEventListener("submit", sendChatMessage);
-subscribeBtn.addEventListener("click", subscribeToStreamer);
+subscribeBtn.addEventListener("click", openSubscriptionDialog);
+subscribeForm.addEventListener("submit", purchaseSubscription);
+cancelSubscribeBtn.addEventListener("click", () => subscribeDialog.close());
+editStreamInfoBtn.addEventListener("click", () => {
+    streamInfoTitle.value = roomDetails.title;
+    streamInfoDescription.value = roomDetails.description || "";
+    streamInfoFeedback.textContent = "";
+    streamInfoFeedback.classList.remove("error");
+    streamInfoDialog.showModal();
+});
+streamInfoForm.addEventListener("submit", saveStreamInformation);
+cancelStreamInfoBtn.addEventListener("click", () => streamInfoDialog.close());
 giftSubsBtn.addEventListener("click", openGiftSubsDialog);
 giftSubsForm.addEventListener("submit", sendGiftSubscriptions);
 cancelGiftSubsBtn.addEventListener("click", () => giftSubsDialog.close());

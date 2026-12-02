@@ -217,6 +217,53 @@ class StreamRoomApiTests(unittest.TestCase):
         self.assertEqual([room["id"] for room in rooms], [created_room_id])
         self.assertEqual(rooms[0]["host_username"], "stream_host")
 
+    def test_stream_description_updates_without_restarting_live_room(self):
+        created = self.host_client.post(
+            "/api/rooms",
+            headers=AJAX_HEADERS,
+            json={
+                "title": "Original title",
+                "description": "Original description",
+            },
+        ).json()
+        room_id = created["id"]
+        self.host_client.post(
+            f"/api/rooms/{room_id}/start",
+            headers=AJAX_HEADERS,
+        )
+        started_at = self.host_client.get(
+            f"/api/rooms/{room_id}"
+        ).json()["started_at"]
+
+        forbidden = self.viewer_client.patch(
+            f"/api/rooms/{room_id}",
+            headers=AJAX_HEADERS,
+            json={"title": "Changed", "description": "Not owner"},
+        )
+        self.assertEqual(forbidden.status_code, 403)
+
+        updated = self.host_client.patch(
+            f"/api/rooms/{room_id}",
+            headers=AJAX_HEADERS,
+            json={
+                "title": "Updated title",
+                "description": "Updated description",
+            },
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        viewer_details = self.viewer_client.get(
+            f"/api/rooms/{room_id}"
+        ).json()
+        self.assertEqual(viewer_details["title"], "Updated title")
+        self.assertEqual(
+            viewer_details["description"],
+            "Updated description",
+        )
+        self.assertEqual(viewer_details["status"], "live")
+        self.assertEqual(viewer_details["started_at"], started_at)
+        listed_room = self.viewer_client.get("/api/rooms").json()[0]
+        self.assertEqual(listed_room["description"], "Updated description")
+
     def test_missing_livekit_configuration_does_not_create_room(self):
         with patch.dict(os.environ, {
             "LIVEKIT_URL": "",

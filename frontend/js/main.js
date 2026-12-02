@@ -5,6 +5,7 @@ const accountArea = document.getElementById("accountArea");
 const startStreamBtn = document.getElementById("startStreamBtn");
 const createRoomForm = document.getElementById("createRoomForm");
 const roomTitle = document.getElementById("roomTitle");
+const roomDescription = document.getElementById("roomDescription");
 const roomFeedback = document.getElementById("roomFeedback");
 const roomList = document.getElementById("roomList");
 const roomsMessage = document.getElementById("roomsMessage");
@@ -104,18 +105,46 @@ async function loadLiveRooms() {
             const card = document.createElement("article");
             card.className = "room-card";
 
+            const hostIdentity = document.createElement("div");
+            hostIdentity.className = "room-card-host";
+            const avatar = document.createElement("span");
+            avatar.className = "avatar room-card-avatar";
+            avatar.setAttribute("aria-hidden", "true");
+            window.WalletHeader.setAvatar(avatar, room.host_avatar_url);
             const title = document.createElement("h3");
             title.textContent = room.title;
 
             const host = document.createElement("p");
             host.textContent = `Streaming by ${room.host_username}`;
+            hostIdentity.append(avatar, host);
+
+            const description = document.createElement("p");
+            description.className = "room-card-description";
+            description.textContent = room.description || "No description provided.";
+            description.hidden = true;
+
+            const infoButton = document.createElement("button");
+            infoButton.className = "btn btn-outline btn-small";
+            infoButton.type = "button";
+            infoButton.textContent = "More Info";
+            infoButton.setAttribute("aria-expanded", "false");
+            infoButton.addEventListener("click", () => {
+                description.hidden = !description.hidden;
+                infoButton.textContent = description.hidden
+                    ? "More Info"
+                    : "Less Info";
+                infoButton.setAttribute(
+                    "aria-expanded",
+                    String(!description.hidden)
+                );
+            });
 
             const watchButton = document.createElement("a");
             watchButton.className = "btn btn-primary btn-small";
             watchButton.href = `/stream/${room.id}`;
             watchButton.textContent = "Watch";
 
-            card.append(title, host, watchButton);
+            card.append(title, hostIdentity, description, infoButton, watchButton);
             roomList.append(card);
         }
     } catch (error) {
@@ -183,7 +212,10 @@ createRoomForm.addEventListener("submit", async (event) => {
                 "Content-Type": "application/json",
                 "X-Requested-With": "XMLHttpRequest"
             },
-            body: JSON.stringify({ title: roomTitle.value })
+            body: JSON.stringify({
+                title: roomTitle.value,
+                description: roomDescription.value
+            })
         });
         window.location.href = `/stream/${room.id}`;
     } catch (error) {

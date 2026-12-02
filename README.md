@@ -78,22 +78,37 @@ available at <http://127.0.0.1:8000/api/health>.
 
 ## Channel subscriptions and gifted subscriptions
 
-- `channel_subscriptions` stores permanent, active relationships by subscriber
-  and streamer user IDs. Startup adds subscription tables and indexes without
-  rebuilding or changing existing account, room, chat, gift, or wallet tables.
-- `POST /api/streamers/{streamer_user_id}/subscribe` uses the session identity,
-  rejects self-subscriptions, and is unique per subscriber/streamer pair.
-  `GET /api/rooms/{stream_id}` returns the current user's subscription state,
-  including after a streamer starts a later room.
+- `channel_subscriptions` stores subscriber/streamer user IDs, source, paid
+  price, and UTC calendar-month expiration. Monthly prices are configurable
+  from Profile Settings (1–1,000,000 Coins; default 1,000).
+- `POST /api/streamers/{streamer_user_id}/subscribe` uses the session identity
+  and a UUID request ID. The server reads the streamer price, then atomically
+  debits the wallet, updates the subscription, and writes a subscription
+  transaction. Retries are idempotent and active subscriptions are not charged
+  twice; there is no auto-renewal or real payment provider.
+- The one-time `legacy_subscription_grace_month` migration grants existing
+  permanent subscriptions one free calendar month from the first deployment
+  that runs the migration. It preserves their rows and never back-charges them.
 - `POST /api/rooms/{stream_id}/gift-subscriptions` accepts a quantity and UUID
   request ID. It creates durable FIFO gift units, randomly assigns eligible
   LiveKit participants, and keeps any remainder pending for that streamer.
-  Gifts have no price and do not debit the virtual wallet.
+  Gifts remain free and do not debit the virtual wallet; their one-month
+  expiration starts when they are assigned.
+- Startup performs additive migrations and transactionally rebuilds only the
+  wallet transaction and gift-unit tables when needed, copying their existing
+  rows so subscription ledger types and repeat gifts after expiration are
+  supported without discarding history.
 - `GET`/`POST /api/rooms/{stream_id}/presence` query the LiveKit server-side
   participant list for viewer counts; the POST also verifies the current
   viewer before assigning one pending gift. The browser does not submit a
   viewer list. Counts are refreshed on LiveKit participant events and by a
   15-second heartbeat while connected.
 - `MAX_GIFT_SUBS_PER_REQUEST` is configurable from 1 to 20 (default 20).
-  Subscription state and gift units are sent over the existing stream
-  WebSocket; no new socket server is introduced.
+  Subscription updates, subscriber status for chat crowns, and stream metadata
+  updates use the existing stream WebSocket; no new socket server is
+  introduced.
+- Profile Settings supports username, monthly price, and validated avatar
+  uploads. Avatars are limited to 2 MB, decoded and re-encoded as generated
+  256×256 WebP files under `backend/data/avatars/` (ignored by Git).
+- Streamers can edit a 500-character stream description without restarting the
+  room. Live Now cards show the streamer avatar and expandable description.

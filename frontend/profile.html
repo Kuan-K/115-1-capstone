@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0">
+    <title>Profile Settings | Capstone Live</title>
+    <link rel="stylesheet" href="/static/css/style.css?v=10">
+</head>
+<body>
+
+<header class="site-header">
+    <a class="brand" href="/">
+        <span class="brand-mark">●</span>
+        Capstone Live
+    </a>
+    <nav class="header-right">
+        <a href="/" class="nav-link">Home</a>
+        <div id="accountArea" class="account-area"></div>
+    </nav>
+</header>
+
+<main class="profile-main">
+    <section class="profile-card" aria-labelledby="profileTitle">
+        <span class="eyebrow">ACCOUNT</span>
+        <h1 id="profileTitle">Profile Settings</h1>
+        <p class="profile-intro">
+            Update your account name, avatar, and monthly channel subscription price.
+        </p>
+
+        <form id="profileForm" class="profile-form">
+            <label for="profileUsername">Username</label>
+            <input id="profileUsername"
+                   name="username"
+                   type="text"
+                   minlength="3"
+                   maxlength="24"
+                   pattern="[a-zA-Z0-9_]+"
+                   autocomplete="username"
+                   required>
+
+            <label for="subscriptionPrice">Monthly subscription price (Coins)</label>
+            <input id="subscriptionPrice"
+                   name="subscription_price"
+                   type="number"
+                   min="1"
+                   max="1000000"
+                   step="1"
+                   required>
+            <small>Choose a whole number from 1 to 1,000,000 Coins per month.</small>
+
+            <p id="profileFeedback"
+               class="profile-feedback"
+               role="status"
+               aria-live="polite"></p>
+            <button id="saveProfileBtn"
+                    class="btn btn-primary"
+                    type="submit">Save Changes</button>
+        </form>
+
+        <section class="avatar-settings" aria-labelledby="avatarTitle">
+            <h2 id="avatarTitle">Profile Avatar</h2>
+            <div class="profile-avatar-preview">
+                <span id="profileAvatar"
+                      class="avatar profile-avatar"
+                      aria-hidden="true"></span>
+                <p>JPEG, PNG, or WebP. Maximum file size: 2 MB.</p>
+            </div>
+            <form id="avatarUploadForm" class="profile-form">
+                <label for="avatarFile">Choose an image</label>
+                <input id="avatarFile"
+                       name="image"
+                       type="file"
+                       accept="image/jpeg,image/png,image/webp"
+                       required>
+                <p id="avatarFeedback"
+                   class="profile-feedback"
+                   role="status"
+                   aria-live="polite"></p>
+                <button id="uploadAvatarBtn"
+                        class="btn btn-outline"
+                        type="submit">Upload Avatar</button>
+            </form>
+        </section>
+    </section>
+</main>
+
+<script src="/static/js/wallet.js?v=2"></script>
+<script src="/static/js/profile.js?v=1"></script>
+</body>
+</html>

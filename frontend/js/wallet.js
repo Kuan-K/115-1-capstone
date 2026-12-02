@@ -3,6 +3,7 @@
     let balanceElement = null;
     let dialogBalanceElement = null;
     let currentDialog = null;
+    let balanceValue = null;
 
     function formatCoins(balance) {
         return new Intl.NumberFormat("en-US").format(balance);
@@ -24,12 +25,26 @@
             console.error("Received an invalid wallet balance.");
             return;
         }
+        balanceValue = balance;
         if (balanceElement) {
             balanceElement.textContent = formatCoins(balance);
         }
         if (dialogBalanceElement) {
             dialogBalanceElement.textContent = formatCoins(balance);
         }
+    }
+
+    function setAvatar(element, avatarUrl) {
+        element.replaceChildren();
+        element.classList.remove("has-image");
+        if (typeof avatarUrl !== "string" || !avatarUrl.startsWith("/api/users/")) {
+            return;
+        }
+        const image = createElement("img", "avatar-image");
+        image.alt = "";
+        image.src = avatarUrl;
+        element.classList.add("has-image");
+        element.append(image);
     }
 
     async function requestJson(path, options = {}) {
@@ -82,6 +97,7 @@
         }
         balanceElement = null;
         dialogBalanceElement = null;
+        balanceValue = null;
     }
 
     function mount(container, user, onLogout) {
@@ -99,9 +115,12 @@
         topupButton.setAttribute("aria-label", "Add Coins");
         wallet.append(topupButton);
 
-        const profile = createElement("div", "user-profile");
+        const profile = createElement("a", "user-profile");
+        profile.href = "/profile";
+        profile.setAttribute("aria-label", "Edit profile");
         const avatar = createElement("span", "avatar");
         avatar.setAttribute("aria-hidden", "true");
+        setAvatar(avatar, user.avatar_url);
         const username = createElement("span", "username", user.username);
         profile.append(avatar, username);
 
@@ -266,5 +285,11 @@
             });
     }
 
-    window.WalletHeader = { mount, unmount, updateBalance };
+    window.WalletHeader = {
+        mount,
+        unmount,
+        updateBalance,
+        setAvatar,
+        getBalance: () => balanceValue
+    };
 })();

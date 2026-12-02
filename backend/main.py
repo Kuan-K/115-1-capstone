@@ -1,7 +1,9 @@
 import asyncio
+import calendar
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 import hashlib
 import json
@@ -14,15 +16,18 @@ import sqlite3
 import time
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
+import warnings
 
 from backend.gifts import GIFT_CATALOG, GIFTS_BY_ID
 from fastapi import (
     Depends,
+    File,
     FastAPI,
     HTTPException,
     Query,
     Request,
     Response,
+    UploadFile,
     WebSocket,
     WebSocketDisconnect,
 )
@@ -31,6 +36,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 from dotenv import load_dotenv
 from livekit import api
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field, StrictInt
 from pwdlib import PasswordHash
 
@@ -49,6 +55,12 @@ LIVEKIT_TOKEN_TTL = timedelta(minutes=10)
 INITIAL_WALLET_BALANCE = 100_000
 MAX_TOPUP_AMOUNT = 1_000_000
 MAX_WALLET_BALANCE = 1_000_000_000_000
+DEFAULT_SUBSCRIPTION_PRICE = 1_000
+MIN_SUBSCRIPTION_PRICE = 1
+MAX_SUBSCRIPTION_PRICE = 1_000_000
+MAX_AVATAR_UPLOAD_BYTES = 2 * 1024 * 1024
+MAX_AVATAR_DIMENSION = 4_096
+MAX_AVATAR_PIXELS = 16_000_000
 try:
     MAX_GIFT_SUBS_PER_REQUEST = int(
         os.getenv("MAX_GIFT_SUBS_PER_REQUEST", "20")
@@ -67,6 +79,239 @@ logger = logging.getLogger(__name__)
 
 
 # ========== Database ==========
+
+def add_calendar_month(timestamp: int) -> int:
+    start = datetime.fromtimestamp(timestamp, timezone.utc)
+    year = start.year + (1 if start.month == 12 else 0)
+    month = 1 if start.month == 12 else start.month + 1
+    day = min(start.day, calendar.monthrange(year, month)[1])
+    expires_at = start.replace(year=year, month=month, day=day)
+    return int(expires_at.timestamp())
+
+
+def _rebuild_gift_subscription_units(conn):
+    table = conn.execute("""
+        SELECT sql FROM sqlite_master
+        WHERE type = 'table' AND name = 'gift_subscription_units'
+    """).fetchone()
+    if table is None:
+        return
+    normalized_sql = " ".join(table["sql"].upper().split())
+    if "UNIQUE(STREAMER_USER_ID, RECIPIENT_USER_ID)" not in normalized_sql:
+        return
+
+    conn.execute("DROP INDEX IF EXISTS idx_gift_subscription_units_pending")
+    conn.execute("""
+        CREATE TABLE gift_subscription_units_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id INTEGER NOT NULL,
+            streamer_user_id INTEGER NOT NULL,
+            status TEXT NOT NULL
+                CHECK(status IN ('pending', 'assigned')),
+            recipient_user_id INTEGER,
+            created_at INTEGER NOT NULL,
+            assigned_at INTEGER,
+            CHECK(
+                (status = 'pending'
+                 AND recipient_user_id IS NULL
+                 AND assigned_at IS NULL)
+                OR
+                (status = 'assigned'
+                 AND recipient_user_id IS NOT NULL
+                 AND assigned_at IS NOT NULL)
+            ),
+            FOREIGN KEY (batch_id)
+                REFERENCES gift_subscription_batches(id) ON DELETE RESTRICT,
+            FOREIGN KEY (batch_id, streamer_user_id)
+                REFERENCES gift_subscription_batches(id, streamer_user_id)
+                ON DELETE RESTRICT,
+            FOREIGN KEY (streamer_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT,
+            FOREIGN KEY (recipient_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT,
+            FOREIGN KEY (recipient_user_id, streamer_user_id)
+                REFERENCES channel_subscriptions(
+                    subscriber_user_id, streamer_user_id
+                ) ON DELETE RESTRICT
+        )
+    """)
+    conn.execute("""
+        INSERT INTO gift_subscription_units_new (
+            id, batch_id, streamer_user_id, status,
+            recipient_user_id, created_at, assigned_at
+        )
+        SELECT id, batch_id, streamer_user_id, status,
+               recipient_user_id, created_at, assigned_at
+        FROM gift_subscription_units
+    """)
+    conn.execute("DROP TABLE gift_subscription_units")
+    conn.execute("""
+        ALTER TABLE gift_subscription_units_new
+        RENAME TO gift_subscription_units
+    """)
+    conn.execute("""
+        CREATE INDEX idx_gift_subscription_units_pending
+            ON gift_subscription_units(streamer_user_id, status, id)
+    """)
+
+
+def _rebuild_wallet_transactions(conn):
+    table = conn.execute("""
+        SELECT sql FROM sqlite_master
+        WHERE type = 'table' AND name = 'wallet_transactions'
+    """).fetchone()
+    if table is None:
+        return
+    columns = {
+        row["name"]
+        for row in conn.execute(
+            "PRAGMA table_info(wallet_transactions)"
+        ).fetchall()
+    }
+    normalized_sql = " ".join(table["sql"].upper().split())
+    if (
+        "related_streamer_user_id" in columns
+        and "subscription_expires_at" in columns
+        and "'SUBSCRIPTION'" in normalized_sql
+    ):
+        return
+
+    conn.execute("DROP INDEX IF EXISTS idx_wallet_transactions_user_created")
+    conn.execute("""
+        CREATE TABLE wallet_transactions_new (
+            transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            transaction_type TEXT NOT NULL
+                CHECK(transaction_type IN ('topup', 'gift', 'subscription')),
+            amount INTEGER NOT NULL
+                CHECK(typeof(amount) = 'integer' AND amount != 0),
+            balance_after INTEGER NOT NULL
+                CHECK(typeof(balance_after) = 'integer'
+                      AND balance_after BETWEEN 0 AND 1000000000000),
+            idempotency_key TEXT NOT NULL,
+            related_gift_event_id TEXT UNIQUE,
+            related_streamer_user_id INTEGER,
+            subscription_expires_at INTEGER,
+            created_at TEXT NOT NULL,
+            UNIQUE(user_id, idempotency_key),
+            CHECK(
+                (transaction_type = 'topup' AND amount > 0
+                 AND related_gift_event_id IS NULL
+                 AND related_streamer_user_id IS NULL
+                 AND subscription_expires_at IS NULL)
+                OR
+                (transaction_type = 'gift' AND amount < 0
+                 AND related_gift_event_id IS NOT NULL
+                 AND related_streamer_user_id IS NULL
+                 AND subscription_expires_at IS NULL)
+                OR
+                (transaction_type = 'subscription' AND amount < 0
+                 AND related_gift_event_id IS NULL
+                 AND related_streamer_user_id IS NOT NULL
+                 AND subscription_expires_at IS NOT NULL)
+            ),
+            FOREIGN KEY (user_id)
+                REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (related_gift_event_id)
+                REFERENCES gift_events(event_id) ON DELETE RESTRICT,
+            FOREIGN KEY (related_streamer_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT
+        )
+    """)
+    conn.execute("""
+        INSERT INTO wallet_transactions_new (
+            transaction_id, user_id, transaction_type, amount,
+            balance_after, idempotency_key, related_gift_event_id,
+            related_streamer_user_id, subscription_expires_at, created_at
+        )
+        SELECT transaction_id, user_id, transaction_type, amount,
+               balance_after, idempotency_key, related_gift_event_id,
+               NULL, NULL, created_at
+        FROM wallet_transactions
+    """)
+    conn.execute("DROP TABLE wallet_transactions")
+    conn.execute("""
+        ALTER TABLE wallet_transactions_new
+        RENAME TO wallet_transactions
+    """)
+    conn.execute("""
+        CREATE INDEX idx_wallet_transactions_user_created
+            ON wallet_transactions(user_id, created_at)
+    """)
+
+
+def migrate_database(conn):
+    conn.execute("BEGIN IMMEDIATE")
+
+    user_columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(users)").fetchall()
+    }
+    if "avatar_filename" not in user_columns:
+        conn.execute("ALTER TABLE users ADD COLUMN avatar_filename TEXT")
+    if "subscription_price" not in user_columns:
+        conn.execute(f"""
+            ALTER TABLE users ADD COLUMN subscription_price INTEGER
+                NOT NULL DEFAULT {DEFAULT_SUBSCRIPTION_PRICE}
+                CHECK(subscription_price BETWEEN
+                      {MIN_SUBSCRIPTION_PRICE} AND
+                      {MAX_SUBSCRIPTION_PRICE})
+        """)
+
+    room_columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(stream_rooms)").fetchall()
+    }
+    if "description" not in room_columns:
+        conn.execute("""
+            ALTER TABLE stream_rooms ADD COLUMN description TEXT
+                NOT NULL DEFAULT '' CHECK(length(description) <= 500)
+        """)
+    if "updated_at" not in room_columns:
+        conn.execute("ALTER TABLE stream_rooms ADD COLUMN updated_at INTEGER")
+
+    subscription_columns = {
+        row["name"]
+        for row in conn.execute(
+            "PRAGMA table_info(channel_subscriptions)"
+        ).fetchall()
+    }
+    if "expires_at" not in subscription_columns:
+        conn.execute(
+            "ALTER TABLE channel_subscriptions ADD COLUMN expires_at INTEGER"
+        )
+    if "paid_price" not in subscription_columns:
+        conn.execute("""
+            ALTER TABLE channel_subscriptions ADD COLUMN paid_price INTEGER
+                NOT NULL DEFAULT 0
+                CHECK(typeof(paid_price) = 'integer' AND paid_price >= 0)
+        """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            migration_id TEXT PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        )
+    """)
+    grace_migration = conn.execute("""
+        SELECT 1 FROM schema_migrations
+        WHERE migration_id = 'legacy_subscription_grace_month'
+    """).fetchone()
+    if grace_migration is None:
+        now = int(time.time())
+        grace_end = add_calendar_month(now)
+        conn.execute("""
+            UPDATE channel_subscriptions
+            SET expires_at = ?
+            WHERE expires_at IS NULL
+        """, (grace_end,))
+        conn.execute("""
+            INSERT INTO schema_migrations (migration_id, applied_at)
+            VALUES ('legacy_subscription_grace_month', ?)
+        """, (now,))
+
+    _rebuild_gift_subscription_units(conn)
+    _rebuild_wallet_transactions(conn)
 
 @contextmanager
 def get_connection():
@@ -92,7 +337,11 @@ def initialize_database():
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL
+            password_hash TEXT NOT NULL,
+            avatar_filename TEXT,
+            subscription_price INTEGER NOT NULL
+                DEFAULT 1000
+                CHECK(subscription_price BETWEEN 1 AND 1000000)
         );
 
         CREATE TABLE IF NOT EXISTS sessions (
@@ -110,6 +359,9 @@ def initialize_database():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             livekit_room_name TEXT NOT NULL UNIQUE,
             title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 100),
+            description TEXT NOT NULL DEFAULT ''
+                CHECK(length(description) <= 500),
+            updated_at INTEGER,
             host_user_id INTEGER NOT NULL,
             status TEXT NOT NULL
                 CHECK(status IN ('created', 'live', 'ended')),
@@ -135,6 +387,9 @@ def initialize_database():
                 CHECK(source IN ('self', 'gift')),
             gift_sender_user_id INTEGER,
             created_at INTEGER NOT NULL,
+            expires_at INTEGER,
+            paid_price INTEGER NOT NULL DEFAULT 0
+                CHECK(typeof(paid_price) = 'integer' AND paid_price >= 0),
             PRIMARY KEY (subscriber_user_id, streamer_user_id),
             CHECK(
                 (source = 'self' AND gift_sender_user_id IS NULL)
@@ -200,7 +455,6 @@ def initialize_database():
                  AND recipient_user_id IS NOT NULL
                  AND assigned_at IS NOT NULL)
             ),
-            UNIQUE(streamer_user_id, recipient_user_id),
             FOREIGN KEY (batch_id)
                 REFERENCES gift_subscription_batches(id) ON DELETE RESTRICT,
             FOREIGN KEY (batch_id, streamer_user_id)
@@ -266,7 +520,7 @@ def initialize_database():
             transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
             transaction_type TEXT NOT NULL
-                CHECK(transaction_type IN ('topup', 'gift')),
+                CHECK(transaction_type IN ('topup', 'gift', 'subscription')),
             amount INTEGER NOT NULL
                 CHECK(typeof(amount) = 'integer' AND amount != 0),
             balance_after INTEGER NOT NULL
@@ -274,24 +528,43 @@ def initialize_database():
                       AND balance_after BETWEEN 0 AND 1000000000000),
             idempotency_key TEXT NOT NULL,
             related_gift_event_id TEXT UNIQUE,
+            related_streamer_user_id INTEGER,
+            subscription_expires_at INTEGER,
             created_at TEXT NOT NULL,
             UNIQUE(user_id, idempotency_key),
             CHECK(
                 (transaction_type = 'topup' AND amount > 0
-                 AND related_gift_event_id IS NULL)
+                 AND related_gift_event_id IS NULL
+                 AND related_streamer_user_id IS NULL
+                 AND subscription_expires_at IS NULL)
                 OR
                 (transaction_type = 'gift' AND amount < 0
-                 AND related_gift_event_id IS NOT NULL)
+                 AND related_gift_event_id IS NOT NULL
+                 AND related_streamer_user_id IS NULL
+                 AND subscription_expires_at IS NULL)
+                OR
+                (transaction_type = 'subscription' AND amount < 0
+                 AND related_gift_event_id IS NULL
+                 AND related_streamer_user_id IS NOT NULL
+                 AND subscription_expires_at IS NOT NULL)
             ),
             FOREIGN KEY (user_id)
                 REFERENCES users(id) ON DELETE CASCADE,
             FOREIGN KEY (related_gift_event_id)
-                REFERENCES gift_events(event_id) ON DELETE RESTRICT
+                REFERENCES gift_events(event_id) ON DELETE RESTRICT,
+            FOREIGN KEY (related_streamer_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT
         );
 
         CREATE INDEX IF NOT EXISTS idx_wallet_transactions_user_created
             ON wallet_transactions(user_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            migration_id TEXT PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        );
         """)
+        migrate_database(conn)
 
     now = int(time.time())
     with get_connection() as conn:
@@ -329,6 +602,20 @@ class Credentials(BaseModel):
 
 class StreamRoomCreate(BaseModel):
     title: str
+    description: str = ""
+
+
+class StreamRoomUpdate(BaseModel):
+    title: str
+    description: str
+
+
+class ProfileUpdate(BaseModel):
+    username: str
+    subscription_price: StrictInt = Field(
+        ge=MIN_SUBSCRIPTION_PRICE,
+        le=MAX_SUBSCRIPTION_PRICE,
+    )
 
 
 class WalletTopupRequest(BaseModel):
@@ -341,6 +628,10 @@ class GiftSubscriptionRequest(BaseModel):
         ge=1,
         le=MAX_GIFT_SUBS_PER_REQUEST,
     )
+    request_id: UUID
+
+
+class SubscriptionPurchaseRequest(BaseModel):
     request_id: UUID
 
 
@@ -359,13 +650,20 @@ def token_digest(token: str) -> str:
     ).hexdigest()
 
 
+def user_avatar_url(user_id: int, filename: str | None):
+    if not filename or not re.fullmatch(r"[a-f0-9]{32}\.webp", filename):
+        return None
+    return f"/api/users/{user_id}/avatar/{filename}"
+
+
 def get_session_user(token: str | None):
     if not token:
         return None
 
     with get_connection() as conn:
         row = conn.execute("""
-            SELECT users.id, users.username
+            SELECT users.id, users.username, users.avatar_filename,
+                   users.subscription_price
             FROM sessions
             JOIN users ON sessions.user_id = users.id
             WHERE sessions.token_hash = ?
@@ -380,7 +678,12 @@ def get_session_user(token: str | None):
 
     return {
         "id": row["id"],
-        "username": row["username"]
+        "username": row["username"],
+        "avatar_url": user_avatar_url(
+            row["id"],
+            row["avatar_filename"],
+        ),
+        "subscription_price": row["subscription_price"],
     }
 
 
@@ -428,16 +731,28 @@ def get_stream_room(room_id: int):
     return row
 
 
-def is_channel_subscribed(subscriber_user_id: int, streamer_user_id: int):
+def get_active_channel_subscription(
+    subscriber_user_id: int,
+    streamer_user_id: int,
+):
+    now = int(time.time())
     with get_connection() as conn:
         row = conn.execute("""
-            SELECT 1
+            SELECT source, paid_price, expires_at
             FROM channel_subscriptions
             WHERE subscriber_user_id = ?
               AND streamer_user_id = ?
               AND status = 'active'
-        """, (subscriber_user_id, streamer_user_id)).fetchone()
-    return row is not None
+              AND (expires_at IS NULL OR expires_at > ?)
+        """, (subscriber_user_id, streamer_user_id, now)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def is_channel_subscribed(subscriber_user_id: int, streamer_user_id: int):
+    return get_active_channel_subscription(
+        subscriber_user_id,
+        streamer_user_id,
+    ) is not None
 
 
 def _gift_batch_summary(row):
@@ -537,7 +852,8 @@ def create_gift_subscription_batch(
                     SELECT subscriber_user_id
                     FROM channel_subscriptions
                     WHERE streamer_user_id = ? AND status = 'active'
-                """, (streamer_user_id,)).fetchall()
+                      AND (expires_at IS NULL OR expires_at > ?)
+                """, (streamer_user_id, int(time.time()))).fetchall()
             }
             eligible_user_ids = list(
                 valid_users - subscribed_users
@@ -550,6 +866,7 @@ def create_gift_subscription_batch(
             min(quantity, len(eligible_user_ids)),
         )
         created_at = int(time.time())
+        expires_at = add_calendar_month(created_at)
         batch_id = conn.execute("""
             INSERT INTO gift_subscription_batches (
                 sender_user_id, streamer_user_id, request_id,
@@ -570,14 +887,24 @@ def create_gift_subscription_batch(
             cursor = conn.execute("""
                 INSERT INTO channel_subscriptions (
                     subscriber_user_id, streamer_user_id, status, source,
-                    gift_sender_user_id, created_at
+                    gift_sender_user_id, created_at, expires_at, paid_price
                 )
-                VALUES (?, ?, 'active', 'gift', ?, ?)
-                ON CONFLICT(subscriber_user_id, streamer_user_id) DO NOTHING
+                VALUES (?, ?, 'active', 'gift', ?, ?, ?, 0)
+                ON CONFLICT(subscriber_user_id, streamer_user_id) DO UPDATE
+                SET status = 'active',
+                    source = 'gift',
+                    gift_sender_user_id = excluded.gift_sender_user_id,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at,
+                    paid_price = 0
+                WHERE channel_subscriptions.expires_at IS NOT NULL
+                  AND channel_subscriptions.expires_at <= ?
             """, (
                 recipient_user_id,
                 streamer_user_id,
                 sender_user_id,
+                created_at,
+                expires_at,
                 created_at,
             ))
             if cursor.rowcount == 0:
@@ -628,6 +955,7 @@ def create_gift_subscription_batch(
     return {
         **_gift_batch_summary(batch),
         "assigned_user_ids": assigned_user_ids,
+        "expires_at": expires_at,
         "duplicate": False,
     }
 
@@ -663,7 +991,12 @@ def assign_pending_gift_subscription(
             WHERE subscriber_user_id = ?
               AND streamer_user_id = ?
               AND status = 'active'
-        """, (recipient_user_id, streamer_user_id)).fetchone()
+              AND (expires_at IS NULL OR expires_at > ?)
+        """, (
+            recipient_user_id,
+            streamer_user_id,
+            int(time.time()),
+        )).fetchone()
         if already_subscribed is not None:
             return None
 
@@ -682,17 +1015,28 @@ def assign_pending_gift_subscription(
             return None
 
         assigned_at = int(time.time())
+        expires_at = add_calendar_month(assigned_at)
         cursor = conn.execute("""
             INSERT INTO channel_subscriptions (
                 subscriber_user_id, streamer_user_id, status, source,
-                gift_sender_user_id, created_at
+                gift_sender_user_id, created_at, expires_at, paid_price
             )
-            VALUES (?, ?, 'active', 'gift', ?, ?)
-            ON CONFLICT(subscriber_user_id, streamer_user_id) DO NOTHING
+            VALUES (?, ?, 'active', 'gift', ?, ?, ?, 0)
+            ON CONFLICT(subscriber_user_id, streamer_user_id) DO UPDATE
+            SET status = 'active',
+                source = 'gift',
+                gift_sender_user_id = excluded.gift_sender_user_id,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at,
+                paid_price = 0
+            WHERE channel_subscriptions.expires_at IS NOT NULL
+              AND channel_subscriptions.expires_at <= ?
         """, (
             recipient_user_id,
             streamer_user_id,
             unit["sender_user_id"],
+            assigned_at,
+            expires_at,
             assigned_at,
         ))
         if cursor.rowcount == 0:
@@ -733,6 +1077,7 @@ def assign_pending_gift_subscription(
         "assigned_total": batch["assigned_quantity"],
         "assigned_immediately": batch["assigned_immediately"],
         "pending_gifts": batch["pending_quantity"],
+        "expires_at": expires_at,
     }
 
 
@@ -776,6 +1121,7 @@ async def publish_subscription_update(
     subscriber_user_id: int,
     source: str,
     stream_id: int | None,
+    expires_at: int | None = None,
 ):
     event = {
         "type": "subscription.updated",
@@ -784,6 +1130,7 @@ async def publish_subscription_update(
             "subscriber_id": subscriber_user_id,
             "is_subscribed": True,
             "source": source,
+            "expires_at": expires_at,
         },
     }
     await connection_manager.broadcast_user(subscriber_user_id, event)
@@ -979,13 +1326,33 @@ def create_chat_message(stream_id: int, user_id: int, content: str):
         if cursor.rowcount == 0:
             return None
         message_id = cursor.lastrowid
+        row = conn.execute("""
+            SELECT m.id, m.stream_id, m.user_id, u.username,
+                   u.avatar_filename, m.content, m.created_at,
+                   CASE WHEN s.subscriber_user_id IS NULL THEN 0 ELSE 1 END
+                       AS is_subscriber,
+                   s.expires_at AS subscription_expires_at
+            FROM messages AS m
+            JOIN users AS u ON u.id = m.user_id
+            JOIN stream_rooms AS r ON r.id = m.stream_id
+            LEFT JOIN channel_subscriptions AS s
+              ON s.subscriber_user_id = m.user_id
+             AND s.streamer_user_id = r.host_user_id
+             AND s.status = 'active'
+             AND (s.expires_at IS NULL OR s.expires_at > ?)
+            WHERE m.id = ?
+        """, (created_at, message_id)).fetchone()
 
     return {
-        "id": message_id,
-        "stream_id": stream_id,
-        "user_id": user_id,
-        "content": content,
-        "created_at": created_at,
+        "id": row["id"],
+        "stream_id": row["stream_id"],
+        "user_id": row["user_id"],
+        "username": row["username"],
+        "avatar_url": user_avatar_url(row["user_id"], row["avatar_filename"]),
+        "content": row["content"],
+        "created_at": row["created_at"],
+        "is_subscriber": bool(row["is_subscriber"]),
+        "subscription_expires_at": row["subscription_expires_at"],
     }
 
 
@@ -1002,6 +1369,14 @@ class WalletNotFound(WalletOperationError):
 
 
 class WalletLimitExceeded(WalletOperationError):
+    pass
+
+
+class SubscriptionIdempotencyConflict(WalletOperationError):
+    pass
+
+
+class SubscriptionStreamerNotFound(WalletOperationError):
     pass
 
 
@@ -1093,6 +1468,163 @@ def apply_wallet_topup(
     return {
         "transaction_id": transaction.lastrowid,
         "balance": balance,
+        "duplicate": False,
+    }
+
+
+def apply_monthly_subscription(
+    subscriber_user_id: int,
+    streamer_user_id: int,
+    request_id: str,
+) -> dict:
+    idempotency_key = f"subscription:{request_id}"
+    now = int(time.time())
+    created_at = datetime.now(timezone.utc).isoformat(
+        timespec="milliseconds"
+    ).replace("+00:00", "Z")
+
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = conn.execute("""
+            SELECT transaction_id, transaction_type, amount, balance_after,
+                   related_streamer_user_id, subscription_expires_at
+            FROM wallet_transactions
+            WHERE user_id = ? AND idempotency_key = ?
+        """, (subscriber_user_id, idempotency_key)).fetchone()
+        if previous is not None:
+            if (
+                previous["transaction_type"] != "subscription"
+                or previous["related_streamer_user_id"] != streamer_user_id
+            ):
+                raise SubscriptionIdempotencyConflict
+            current_wallet = conn.execute("""
+                SELECT balance
+                FROM wallets
+                WHERE user_id = ?
+            """, (subscriber_user_id,)).fetchone()
+            if current_wallet is None:
+                raise WalletNotFound("Wallet is not initialized")
+            return {
+                "transaction_id": previous["transaction_id"],
+                "streamer_id": streamer_user_id,
+                "price": -previous["amount"],
+                "balance": current_wallet["balance"],
+                "expires_at": previous["subscription_expires_at"],
+                "is_subscribed": True,
+                "source": "self",
+                "created": False,
+                "duplicate": True,
+            }
+
+        streamer = conn.execute("""
+            SELECT subscription_price
+            FROM users
+            WHERE id = ?
+        """, (streamer_user_id,)).fetchone()
+        if streamer is None:
+            raise SubscriptionStreamerNotFound
+
+        wallet = conn.execute("""
+            SELECT balance
+            FROM wallets
+            WHERE user_id = ?
+        """, (subscriber_user_id,)).fetchone()
+        if wallet is None:
+            raise WalletNotFound("Wallet is not initialized")
+
+        current_subscription = conn.execute("""
+            SELECT source, paid_price, expires_at
+            FROM channel_subscriptions
+            WHERE subscriber_user_id = ?
+              AND streamer_user_id = ?
+              AND status = 'active'
+              AND (expires_at IS NULL OR expires_at > ?)
+        """, (subscriber_user_id, streamer_user_id, now)).fetchone()
+        if current_subscription is not None:
+            return {
+                "streamer_id": streamer_user_id,
+                "price": current_subscription["paid_price"],
+                "balance": int(wallet["balance"]),
+                "expires_at": current_subscription["expires_at"],
+                "is_subscribed": True,
+                "source": current_subscription["source"],
+                "created": False,
+                "duplicate": False,
+            }
+
+        price = int(streamer["subscription_price"])
+        if int(wallet["balance"]) < price:
+            return {
+                "status": "insufficient",
+                "price": price,
+                "balance": int(wallet["balance"]),
+                "is_subscribed": False,
+                "created": False,
+                "duplicate": False,
+            }
+
+        expires_at = add_calendar_month(now)
+        new_balance = int(wallet["balance"]) - price
+        wallet_update = conn.execute("""
+            UPDATE wallets
+            SET balance = ?, updated_at = ?
+            WHERE user_id = ? AND balance >= ?
+        """, (new_balance, now, subscriber_user_id, price))
+        if wallet_update.rowcount != 1:
+            raise RuntimeError("Wallet balance changed during subscription")
+
+        subscription = conn.execute("""
+            INSERT INTO channel_subscriptions (
+                subscriber_user_id, streamer_user_id, status, source,
+                gift_sender_user_id, created_at, expires_at, paid_price
+            )
+            VALUES (?, ?, 'active', 'self', NULL, ?, ?, ?)
+            ON CONFLICT(subscriber_user_id, streamer_user_id) DO UPDATE
+            SET status = 'active',
+                source = 'self',
+                gift_sender_user_id = NULL,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at,
+                paid_price = excluded.paid_price
+            WHERE channel_subscriptions.expires_at IS NOT NULL
+              AND channel_subscriptions.expires_at <= ?
+        """, (
+            subscriber_user_id,
+            streamer_user_id,
+            now,
+            expires_at,
+            price,
+            now,
+        ))
+        if subscription.rowcount != 1:
+            raise RuntimeError("Active subscription changed during purchase")
+
+        transaction = conn.execute("""
+            INSERT INTO wallet_transactions (
+                user_id, transaction_type, amount, balance_after,
+                idempotency_key, related_streamer_user_id,
+                subscription_expires_at, created_at
+            )
+            VALUES (?, 'subscription', ?, ?, ?, ?, ?, ?)
+        """, (
+            subscriber_user_id,
+            -price,
+            new_balance,
+            idempotency_key,
+            streamer_user_id,
+            expires_at,
+            created_at,
+        ))
+
+    return {
+        "transaction_id": transaction.lastrowid,
+        "streamer_id": streamer_user_id,
+        "price": price,
+        "balance": new_balance,
+        "expires_at": expires_at,
+        "is_subscribed": True,
+        "source": "self",
+        "created": True,
         "duplicate": False,
     }
 
@@ -1247,6 +1779,11 @@ def login_page():
 @app.get("/register")
 def register_page():
     return FileResponse(FRONTEND_DIR / "register.html")
+
+
+@app.get("/profile")
+def profile_page():
+    return FileResponse(FRONTEND_DIR / "profile.html")
 
 
 # Redirect the old /auth route to /login
@@ -1426,6 +1963,164 @@ def me(user=Depends(current_user)):
     return user
 
 
+@app.get("/api/profile")
+def get_profile(user=Depends(current_user)):
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT username, subscription_price, avatar_filename
+            FROM users
+            WHERE id = ?
+        """, (user["id"],)).fetchone()
+    if row is None:
+        raise HTTPException(404, "找不到會員資料")
+    return {
+        "username": row["username"],
+        "subscription_price": row["subscription_price"],
+        "avatar_url": user_avatar_url(user["id"], row["avatar_filename"]),
+    }
+
+
+@app.patch("/api/profile")
+def update_profile(
+    data: ProfileUpdate,
+    _=Depends(require_ajax),
+    user=Depends(current_user),
+):
+    username = data.username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_]{3,24}", username):
+        raise HTTPException(400, "帳號限 3～24 位英文、數字或底線")
+
+    try:
+        with get_connection() as conn:
+            conn.execute("""
+                UPDATE users
+                SET username = ?, subscription_price = ?
+                WHERE id = ?
+            """, (username, data.subscription_price, user["id"]))
+            row = conn.execute("""
+                SELECT username, subscription_price, avatar_filename
+                FROM users
+                WHERE id = ?
+            """, (user["id"],)).fetchone()
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(409, "此帳號已有人使用") from error
+
+    return {
+        "username": row["username"],
+        "subscription_price": row["subscription_price"],
+        "avatar_url": user_avatar_url(user["id"], row["avatar_filename"]),
+    }
+
+
+@app.get("/api/users/{user_id}/avatar/{filename}")
+def get_user_avatar(user_id: int, filename: str):
+    if not re.fullmatch(r"[a-f0-9]{32}\.webp", filename):
+        raise HTTPException(404, "找不到頭像")
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT avatar_filename FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    if row is None or row["avatar_filename"] != filename:
+        raise HTTPException(404, "找不到頭像")
+
+    avatar_path = DB_DIR / "avatars" / filename
+    if not avatar_path.is_file():
+        raise HTTPException(404, "找不到頭像")
+    return FileResponse(
+        avatar_path,
+        media_type="image/webp",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.post("/api/profile/avatar")
+async def upload_profile_avatar(
+    image: UploadFile = File(...),
+    _=Depends(require_ajax),
+    user=Depends(current_user),
+):
+    try:
+        image_bytes = await image.read(MAX_AVATAR_UPLOAD_BYTES + 1)
+    finally:
+        await image.close()
+    if len(image_bytes) > MAX_AVATAR_UPLOAD_BYTES:
+        raise HTTPException(413, "頭像檔案不可超過 2 MB")
+    if not image_bytes:
+        raise HTTPException(400, "請選擇圖片檔案")
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(image_bytes)) as uploaded:
+                if uploaded.format not in {"JPEG", "PNG", "WEBP"}:
+                    raise HTTPException(400, "頭像僅支援 JPEG、PNG 或 WebP")
+                width, height = uploaded.size
+                if (
+                    width > MAX_AVATAR_DIMENSION
+                    or height > MAX_AVATAR_DIMENSION
+                    or width * height > MAX_AVATAR_PIXELS
+                ):
+                    raise HTTPException(400, "圖片尺寸過大")
+                uploaded.verify()
+            with Image.open(BytesIO(image_bytes)) as decoded:
+                decoded.load()
+                avatar = ImageOps.fit(
+                    decoded.convert("RGB"),
+                    (256, 256),
+                    method=Image.Resampling.LANCZOS,
+                )
+                output = BytesIO()
+                avatar.save(output, format="WEBP", quality=85, method=6)
+                normalized_image = output.getvalue()
+    except HTTPException:
+        raise
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        UnidentifiedImageError,
+        OSError,
+    ) as error:
+        raise HTTPException(400, "無法讀取圖片，請重新選擇有效圖片") from error
+
+    avatar_dir = DB_DIR / "avatars"
+    avatar_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid4().hex}.webp"
+    avatar_path = avatar_dir / filename
+    temporary_path = avatar_dir / f".{uuid4().hex}.tmp"
+    temporary_path.write_bytes(normalized_image)
+    temporary_path.replace(avatar_path)
+
+    try:
+        with get_connection() as conn:
+            previous = conn.execute(
+                "SELECT avatar_filename FROM users WHERE id = ?",
+                (user["id"],),
+            ).fetchone()
+            if previous is None:
+                raise HTTPException(404, "找不到會員資料")
+            conn.execute(
+                "UPDATE users SET avatar_filename = ? WHERE id = ?",
+                (filename, user["id"]),
+            )
+    except sqlite3.Error:
+        if avatar_path.exists():
+            avatar_path.unlink()
+        raise
+
+    old_filename = previous["avatar_filename"]
+    if old_filename and old_filename != filename:
+        old_path = avatar_dir / old_filename
+        try:
+            old_path.unlink(missing_ok=True)
+        except OSError as error:
+            logger.warning("Could not remove previous avatar: %s", error)
+
+    return {
+        "avatar_url": user_avatar_url(user["id"], filename),
+    }
+
+
 # ========== Logout ==========
 
 @app.post("/api/auth/logout")
@@ -1463,12 +2158,15 @@ def create_stream_room(
     user=Depends(current_user),
 ):
     title = data.title.strip()
+    description = data.description.strip()
 
     if not 1 <= len(title) <= 100:
         raise HTTPException(
             400,
             "直播標題長度需為 1～100 字"
         )
+    if len(description) > 500:
+        raise HTTPException(400, "直播描述不可超過 500 字")
 
     room_name = f"capstone-{uuid4().hex}"
     now = int(time.time())
@@ -1476,15 +2174,17 @@ def create_stream_room(
     with get_connection() as conn:
         cursor = conn.execute(
             """INSERT INTO stream_rooms
-               (livekit_room_name, title, host_user_id, status, created_at)
-               VALUES (?, ?, ?, 'created', ?)""",
-            (room_name, title, user["id"], now)
+               (livekit_room_name, title, description, updated_at,
+                host_user_id, status, created_at)
+               VALUES (?, ?, ?, ?, ?, 'created', ?)""",
+            (room_name, title, description, now, user["id"], now)
         )
         room_id = cursor.lastrowid
 
     return {
         "id": room_id,
         "title": title,
+        "description": description,
         "host_user_id": user["id"],
         "status": "created",
     }
@@ -1497,7 +2197,9 @@ def stream_room_details(
 ):
     with get_connection() as conn:
         row = conn.execute("""
-            SELECT r.id, r.title, r.host_user_id, u.username AS host_username,
+            SELECT r.id, r.title, r.description, r.updated_at,
+                   r.host_user_id, u.username AS host_username,
+                   u.avatar_filename, u.subscription_price,
                    r.status, r.created_at, r.started_at
             FROM stream_rooms AS r
             JOIN users AS u ON u.id = r.host_user_id
@@ -1512,75 +2214,141 @@ def stream_room_details(
         raise HTTPException(409, "直播間已結束")
     if not is_host and row["status"] != "live":
         raise HTTPException(409, "直播尚未開始")
+    subscription = get_active_channel_subscription(
+        user["id"],
+        row["host_user_id"],
+    )
 
     return {
-        **dict(row),
-        "role": "host" if is_host else "viewer",
-        "is_subscribed": is_channel_subscribed(
-            user["id"],
+        "id": row["id"],
+        "title": row["title"],
+        "description": row["description"],
+        "updated_at": row["updated_at"],
+        "host_user_id": row["host_user_id"],
+        "host_username": row["host_username"],
+        "host_avatar_url": user_avatar_url(
             row["host_user_id"],
+            row["avatar_filename"],
+        ),
+        "subscription_price": row["subscription_price"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "role": "host" if is_host else "viewer",
+        "is_subscribed": subscription is not None,
+        "subscription_expires_at": (
+            subscription["expires_at"] if subscription else None
         ),
         "server_now": int(time.time()),
         "max_gift_subscriptions_per_request": MAX_GIFT_SUBS_PER_REQUEST,
     }
 
 
+@app.patch("/api/rooms/{room_id}")
+async def update_stream_room(
+    room_id: int,
+    data: StreamRoomUpdate,
+    _=Depends(require_ajax),
+    user=Depends(current_user),
+):
+    title = data.title.strip()
+    description = data.description.strip()
+    if not 1 <= len(title) <= 100:
+        raise HTTPException(400, "直播標題長度需為 1～100 字")
+    if len(description) > 500:
+        raise HTTPException(400, "直播描述不可超過 500 字")
+
+    now = int(time.time())
+    with get_connection() as conn:
+        room = conn.execute("""
+            SELECT host_user_id, status
+            FROM stream_rooms
+            WHERE id = ?
+        """, (room_id,)).fetchone()
+        if room is None:
+            raise HTTPException(404, "找不到直播間")
+        if room["host_user_id"] != user["id"]:
+            raise HTTPException(403, "只有主播可以編輯直播資訊")
+        if room["status"] == "ended":
+            raise HTTPException(409, "直播間已結束")
+        conn.execute("""
+            UPDATE stream_rooms
+            SET title = ?, description = ?, updated_at = ?
+            WHERE id = ? AND status != 'ended'
+        """, (title, description, now, room_id))
+
+    event = {
+        "type": "stream.updated",
+        "data": {
+            "stream_id": room_id,
+            "title": title,
+            "description": description,
+            "updated_at": now,
+        },
+    }
+    if room["status"] == "live":
+        await connection_manager.broadcast(room_id, event)
+    return event["data"]
+
+
 @app.post("/api/streamers/{streamer_user_id}/subscribe")
 async def subscribe_to_streamer(
     streamer_user_id: int,
+    data: SubscriptionPurchaseRequest,
     _=Depends(require_ajax),
     user=Depends(current_user),
 ):
     if streamer_user_id == user["id"]:
         raise HTTPException(409, "不能訂閱自己的頻道")
 
-    created_at = int(time.time())
-    with get_connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        streamer = conn.execute(
-            "SELECT id FROM users WHERE id = ?",
-            (streamer_user_id,),
-        ).fetchone()
-        if streamer is None:
-            raise HTTPException(404, "找不到主播")
-        cursor = conn.execute("""
-            INSERT INTO channel_subscriptions (
-                subscriber_user_id, streamer_user_id, status,
-                source, gift_sender_user_id, created_at
-            )
-            VALUES (?, ?, 'active', 'self', NULL, ?)
-            ON CONFLICT(subscriber_user_id, streamer_user_id) DO NOTHING
-        """, (user["id"], streamer_user_id, created_at))
-        subscription = conn.execute("""
-            SELECT source
-            FROM channel_subscriptions
-            WHERE subscriber_user_id = ? AND streamer_user_id = ?
-        """, (user["id"], streamer_user_id)).fetchone()
-        created = cursor.rowcount == 1
-        live_stream_ids = [
-            row["id"]
-            for row in conn.execute("""
+    try:
+        result = await asyncio.to_thread(
+            apply_monthly_subscription,
+            user["id"],
+            streamer_user_id,
+            str(data.request_id),
+        )
+    except SubscriptionIdempotencyConflict as error:
+        raise HTTPException(
+            409,
+            "此訂閱請求 ID 已用於不同的主播",
+        ) from error
+    except SubscriptionStreamerNotFound as error:
+        raise HTTPException(404, "找不到主播") from error
+    except WalletNotFound as error:
+        logger.error("Missing wallet for user_id=%s", user["id"])
+        raise HTTPException(500, "Wallet is not initialized") from error
+
+    if result.get("status") == "insufficient":
+        raise HTTPException(
+            409,
+            f"Coins 不足；月費為 {result['price']} Coins",
+        )
+
+    if result["created"]:
+        with get_connection() as conn:
+            live_stream_ids = [
+                row["id"]
+                for row in conn.execute("""
                 SELECT id
                 FROM stream_rooms
                 WHERE host_user_id = ? AND status = 'live'
-            """, (streamer_user_id,)).fetchall()
-        ]
-
-    if created:
+                """, (streamer_user_id,)).fetchall()
+            ]
         for stream_id in live_stream_ids:
             await publish_subscription_update(
                 streamer_user_id,
                 user["id"],
-                subscription["source"],
+                result["source"],
                 stream_id,
+                result["expires_at"],
             )
+        await connection_manager.broadcast_user(user["id"], {
+            "type": "wallet.balance",
+            "data": {"balance": result["balance"]},
+        })
 
-    return {
-        "streamer_id": streamer_user_id,
-        "is_subscribed": True,
-        "created": created,
-        "source": subscription["source"],
-    }
+    return result
 
 
 @app.get("/api/rooms/{room_id}/presence")
@@ -1597,12 +2365,16 @@ async def stream_presence(
     )
     viewer_count = len(participant_user_ids - {room["host_user_id"]})
     await publish_viewer_count(room_id, viewer_count)
+    subscription = get_active_channel_subscription(
+        user["id"],
+        room["host_user_id"],
+    )
     return {
         "stream_id": room_id,
         "viewer_count": viewer_count,
-        "is_subscribed": is_channel_subscribed(
-            user["id"],
-            room["host_user_id"],
+        "is_subscribed": subscription is not None,
+        "subscription_expires_at": (
+            subscription["expires_at"] if subscription else None
         ),
         "server_now": int(time.time()),
     }
@@ -1640,9 +2412,8 @@ async def confirm_stream_presence(
 
     viewer_count = len(participant_user_ids - {room["host_user_id"]})
     await publish_viewer_count(room_id, viewer_count)
-    is_subscribed = is_channel_subscribed(
-        user["id"],
-        room["host_user_id"],
+    subscription = get_active_channel_subscription(
+        user["id"], room["host_user_id"]
     )
     if assigned_gift is not None:
         await publish_subscription_update(
@@ -1650,6 +2421,7 @@ async def confirm_stream_presence(
             user["id"],
             "gift",
             room_id,
+            assigned_gift["expires_at"],
         )
         await connection_manager.broadcast_user(
             assigned_gift["sender_user_id"],
@@ -1672,7 +2444,10 @@ async def confirm_stream_presence(
     return {
         "stream_id": room_id,
         "viewer_count": viewer_count,
-        "is_subscribed": is_subscribed,
+        "is_subscribed": subscription is not None,
+        "subscription_expires_at": (
+            subscription["expires_at"] if subscription else None
+        ),
         "gift_assigned": assigned_gift is not None,
         "server_now": int(time.time()),
     }
@@ -1735,6 +2510,7 @@ async def gift_subscriptions(
                 recipient_user_id,
                 "gift",
                 room_id,
+                result["expires_at"],
             )
         summary = {
             key: value
@@ -1763,15 +2539,28 @@ async def gift_subscriptions(
 def list_live_rooms(user=Depends(current_user)):
     with get_connection() as conn:
         rows = conn.execute("""
-            SELECT r.id, r.title, r.host_user_id,
-                   u.username AS host_username, r.status, r.created_at
+            SELECT r.id, r.title, r.description, r.host_user_id,
+                   u.username AS host_username, u.avatar_filename,
+                   r.status, r.created_at
             FROM stream_rooms AS r
             JOIN users AS u ON u.id = r.host_user_id
             WHERE r.status = 'live'
             ORDER BY r.created_at DESC
         """).fetchall()
 
-    return [dict(row) for row in rows]
+    return [{
+        "id": row["id"],
+        "title": row["title"],
+        "description": row["description"],
+        "host_user_id": row["host_user_id"],
+        "host_username": row["host_username"],
+        "host_avatar_url": user_avatar_url(
+            row["host_user_id"],
+            row["avatar_filename"],
+        ),
+        "status": row["status"],
+        "created_at": row["created_at"],
+    } for row in rows]
 
 
 @app.get("/api/rooms/{room_id}/messages")
@@ -1787,18 +2576,40 @@ def list_stream_messages(
     if not is_host and room["status"] != "live":
         raise HTTPException(409, "直播尚未開始")
 
+    now = int(time.time())
     with get_connection() as conn:
         rows = conn.execute("""
             SELECT m.id, m.stream_id, m.user_id, u.username,
-                   m.content, m.created_at
+                   u.avatar_filename, m.content, m.created_at,
+                   CASE WHEN s.subscriber_user_id IS NULL THEN 0 ELSE 1 END
+                       AS is_subscriber,
+                   s.expires_at AS subscription_expires_at
             FROM messages AS m
             JOIN users AS u ON u.id = m.user_id
+            LEFT JOIN channel_subscriptions AS s
+              ON s.subscriber_user_id = m.user_id
+             AND s.streamer_user_id = ?
+             AND s.status = 'active'
+             AND (s.expires_at IS NULL OR s.expires_at > ?)
             WHERE m.stream_id = ?
             ORDER BY m.id DESC
             LIMIT ?
-        """, (room_id, limit)).fetchall()
+        """, (room["host_user_id"], now, room_id, limit)).fetchall()
 
-    return [dict(row) for row in reversed(rows)]
+    return [{
+        "id": row["id"],
+        "stream_id": row["stream_id"],
+        "user_id": row["user_id"],
+        "username": row["username"],
+        "avatar_url": user_avatar_url(
+            row["user_id"],
+            row["avatar_filename"],
+        ),
+        "content": row["content"],
+        "created_at": row["created_at"],
+        "is_subscriber": bool(row["is_subscriber"]),
+        "subscription_expires_at": row["subscription_expires_at"],
+    } for row in reversed(rows)]
 
 
 @app.get("/api/rooms/{room_id}/leaderboard")
@@ -2145,7 +2956,6 @@ async def stream_websocket(websocket: WebSocket, stream_id: int):
             await connection_manager.broadcast(stream_id, {
                 "type": "chat.message",
                 **message,
-                "username": user["username"],
             })
     except WebSocketDisconnect:
         return

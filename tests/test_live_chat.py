@@ -225,6 +225,30 @@ class LiveChatTests(unittest.TestCase):
         self.assertEqual(stored["user_id"], self.viewer_id)
         self.assertEqual(stored["content"], "<script>alert(1)</script>")
 
+    def test_stream_metadata_update_uses_existing_websocket_room(self):
+        with (
+            self.websocket(self.host_token, self.live_stream_id) as host_socket,
+            self.websocket(self.viewer_token, self.live_stream_id) as viewer_socket,
+        ):
+            updated = self.client_for(self.host_token).patch(
+                f"/api/rooms/{self.live_stream_id}",
+                headers=AJAX_HEADERS,
+                json={
+                    "title": "New live title",
+                    "description": "New live description",
+                },
+            )
+            self.assertEqual(updated.status_code, 200, updated.text)
+            host_event = host_socket.receive_json()
+            viewer_event = viewer_socket.receive_json()
+
+        self.assertEqual(host_event, viewer_event)
+        self.assertEqual(host_event["type"], "stream.updated")
+        self.assertEqual(
+            host_event["data"]["description"],
+            "New live description",
+        )
+
     def test_validation_rate_limit_logout_and_stream_end_cleanup(self):
         with self.websocket(self.viewer_token, self.live_stream_id) as socket:
             socket.send_json({"type": "chat.send", "content": "   "})

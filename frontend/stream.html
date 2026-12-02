@@ -5,7 +5,7 @@
     <meta name="viewport"
           content="width=device-width, initial-scale=1.0">
     <title>Live Room | Capstone Live</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=9">
+    <link rel="stylesheet" href="/static/css/style.css?v=10">
 </head>
 <body>
 
@@ -25,6 +25,11 @@
         <span id="streamRole" class="eyebrow">LIVE ROOM</span>
         <h1 id="streamTitle">Loading stream...</h1>
         <p id="streamHost" class="stream-meta"></p>
+        <p id="streamDescription" class="stream-description"></p>
+        <button id="editStreamInfoBtn"
+                class="btn btn-outline btn-small"
+                type="button"
+                hidden>Edit Stream Info</button>
         <p id="streamStatus"
            class="stream-status"
            data-state="connecting"
@@ -156,6 +161,36 @@
         </aside>
     </section>
 
+    <dialog id="subscribeDialog" class="subscription-dialog">
+        <form id="subscribeForm" class="wallet-dialog-form">
+            <h2>Subscribe to Channel</h2>
+            <p class="gift-subs-streamer">
+                Subscribe to <strong id="subscribeStreamer">streamer</strong>
+            </p>
+            <p class="subscription-price-row">
+                Monthly price: <strong id="subscribePrice">0 Coins</strong>
+            </p>
+            <p class="subscription-price-row">
+                Wallet balance: <strong id="subscribeBalance">Loading…</strong>
+            </p>
+            <p class="subscription-note">
+                Subscription lasts one calendar month. No automatic renewal.
+            </p>
+            <p id="subscribeFeedback"
+               class="gift-subs-feedback"
+               role="status"
+               aria-live="polite"></p>
+            <div class="gift-subs-actions">
+                <button id="confirmSubscribeBtn"
+                        class="btn btn-primary"
+                        type="submit">Confirm</button>
+                <button id="cancelSubscribeBtn"
+                        class="btn btn-outline"
+                        type="button">Cancel</button>
+            </div>
+        </form>
+    </dialog>
+
     <dialog id="giftSubsDialog" class="gift-subs-dialog">
         <form id="giftSubsForm" class="gift-subs-form">
             <h2>Gift Subscriptions</h2>
@@ -194,12 +229,40 @@
         </form>
     </dialog>
 
+    <dialog id="streamInfoDialog" class="stream-info-dialog">
+        <form id="streamInfoForm" class="wallet-dialog-form">
+            <h2>Edit Stream Info</h2>
+            <label for="streamInfoTitle">Stream title</label>
+            <input id="streamInfoTitle"
+                   class="wallet-amount-input"
+                   maxlength="100"
+                   required>
+            <label for="streamInfoDescription">Stream description</label>
+            <textarea id="streamInfoDescription"
+                      class="wallet-amount-input"
+                      maxlength="500"
+                      rows="5"></textarea>
+            <p id="streamInfoFeedback"
+               class="gift-subs-feedback"
+               role="status"
+               aria-live="polite"></p>
+            <div class="gift-subs-actions">
+                <button id="saveStreamInfoBtn"
+                        class="btn btn-primary"
+                        type="submit">Save Changes</button>
+                <button id="cancelStreamInfoBtn"
+                        class="btn btn-outline"
+                        type="button">Cancel</button>
+            </div>
+        </form>
+    </dialog>
+
     <a class="stream-back" href="/">Back to Capstone Live</a>
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.23.0/dist/livekit-client.umd.min.js"></script>
 <script src="/static/js/gift-overlay.js?v=2"></script>
-<script src="/static/js/wallet.js?v=1"></script>
-<script src="/static/js/stream.js?v=9"></script>
+<script src="/static/js/wallet.js?v=2"></script>
+<script src="/static/js/stream.js?v=10"></script>
 </body>
 </html>

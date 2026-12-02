@@ -46,6 +46,7 @@ pydantic-settings==2.16.2
 pydantic_core==2.50.4
 Pygments==2.21.0
 python-dotenv==1.2.4
+Pillow>=11,<13
 python-multipart==0.0.33
 PyYAML==6.0.3
 requests==2.34.2

@@ -5,7 +5,7 @@
     <meta name="viewport"
           content="width=device-width, initial-scale=1.0">
     <title>Capstone Live</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=4">
+    <link rel="stylesheet" href="/static/css/style.css?v=10">
 </head>
 <body>
 
@@ -78,6 +78,12 @@
                     Create Room
                 </button>
             </div>
+            <label for="roomDescription">Stream description</label>
+            <textarea id="roomDescription"
+                      name="description"
+                      maxlength="500"
+                      rows="3"
+                      placeholder="Tell viewers what this stream is about."></textarea>
             <p id="roomFeedback"
                class="form-feedback"
                role="status"
@@ -128,7 +134,7 @@
     <span id="serverStatus">Checking server...</span>
 </footer>
 
-<script src="/static/js/wallet.js?v=1"></script>
-<script src="/static/js/main.js?v=1"></script>
+<script src="/static/js/wallet.js?v=2"></script>
+<script src="/static/js/main.js?v=2"></script>
 </body>
 </html>

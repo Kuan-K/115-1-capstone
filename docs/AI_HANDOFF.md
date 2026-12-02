@@ -54,21 +54,47 @@
 
 ## Channel subscriptions and gift subscriptions
 
-- Startup creates additive `channel_subscriptions`,
-  `gift_subscription_batches`, and `gift_subscription_units` tables. A
-  subscription is permanent in this phase and keyed by subscriber and streamer
-  user IDs, independent of the current `stream_rooms.id`. The composite
-  primary key prevents duplicate active subscriptions.
+- `channel_subscriptions` remains keyed by subscriber and streamer user IDs,
+  independent of `stream_rooms.id`; it now stores `expires_at` and
+  `paid_price`. The composite primary key prevents overlapping relations.
+  Expiration is evaluated against UTC epoch seconds and extends by one UTC
+  calendar month, clamping month-end dates (for example, January 31 to the
+  final day of February).
+- The one-time `legacy_subscription_grace_month` migration sets expiration for
+  existing permanent subscriptions to one calendar month after the first
+  startup that applies this migration. It does not charge existing members or
+  repeat the grace period on later startups. Existing pending gift units stay
+  in SQLite and receive their one-month validity only when assigned.
+- Profile settings are served at `/profile` and `/api/profile`; members may
+  update username and monthly price. The price range is 1–1,000,000 Coins and
+  defaults to 1,000. Avatar uploads at `/api/profile/avatar` are limited to
+  2 MB, allow JPEG/PNG/WebP input, verify/decode image content, enforce image
+  dimensions, and re-encode to a generated 256×256 WebP file. Files live under
+  `backend/data/avatars/`, are not stored in Git, and are served only through a
+  database-checked user/avatar route.
 - `POST /api/streamers/{streamer_user_id}/subscribe` derives the subscriber
-  from the session, rejects self-subscriptions, and returns the persisted
-  status. `GET /api/rooms/{stream_id}` includes `is_subscribed`,
-  `started_at`, and server time so a room refresh restores state and duration.
+  and price from the authenticated session and database, rejects
+  self-subscriptions, and requires a UUID request ID. `BEGIN IMMEDIATE`
+  serializes balance checks, wallet debit, subscription upsert, and ledger
+  insert; all changes roll back together. The `wallet_transactions` unique
+  `(user_id, idempotency_key)` constraint makes retries safe. No external
+  payment provider or auto-renewal is used.
+- SQLite migration extends user, stream, and subscription rows without deleting
+  them. To permit new `subscription` ledger entries and repeat gifted
+  assignments after expiration, startup transactionally rebuilds only
+  `wallet_transactions` and `gift_subscription_units`, copies all existing
+  rows, and restores indexes/FKs. Gift subscriptions remain free and do not
+  touch wallets; each recipient's one-month term begins at assignment.
+- `GET /api/rooms/{stream_id}` includes the current subscription state and
+  expiry, host avatar/price, stream description, `started_at`, and server time
+  so refresh restores the UI and duration.
 - Gift subscription requests accept a positive quantity up to
   `MAX_GIFT_SUBS_PER_REQUEST` (default 20, configurable from 1 to 20 in the
   environment) and a UUID request ID. A unique sender/request constraint makes
   retries idempotent. Batch creation and pending assignment use
   `BEGIN IMMEDIATE`; unit IDs define FIFO order and the subscription key
-  prevents overlapping gifts or self/gift duplicates.
+  prevents overlapping active subscriptions. Expired recipients can receive a
+  later gift without losing prior batch history.
 - `POST /api/rooms/{stream_id}/gift-subscriptions` obtains candidates from the
   LiveKit RoomService participant list, then checks accounts and existing
   subscriptions inside the write transaction. The sender and streamer are
@@ -79,13 +105,23 @@
   that the authenticated user is actually a participant before attempting one
   FIFO pending assignment. The existing chat WebSocket is intentionally not
   treated as proof of watching; the frontend refreshes metrics on LiveKit
-  participant events and every 15 seconds while connected. The viewer count
-  is ephemeral and scoped by stream ID.
+  participant events and every 15 seconds while connected. A successful
+  pending assignment is explicitly reported as a free gifted subscription in
+  the stream UI; the GET used on page load does not claim gifts or invoke the
+  paid subscription endpoint. The viewer count is ephemeral and scoped by
+  stream ID.
 - The stream information bar uses the existing generated round avatar, the
   backend's `started_at`, and a share URL made only from the current origin and
   `/stream/{room_id}` path. No access token or session data is shared.
-- Gift subscriptions are simulated: they have no price, expiration, renewal,
-  wallet debit, badge, or subscriber-only chat behavior.
+- Profile avatars are reused in the account header, Live Now cards, stream
+  information bar, and chat messages. The backend attaches an `is_subscriber`
+  flag to chat history/events; the frontend displays a crown only while the
+  subscription is valid. No username border or subscriber-only chat behavior
+  is implemented.
+- Stream title/description edits use host-authorized `PATCH /api/rooms/{id}`
+  and broadcast `stream.updated` over the existing stream WebSocket. The edit
+  does not alter room status, `started_at`, LiveKit, chat, or gift state.
+- `README.md` documents the current subscription and profile behavior.
 
 ## Validation
 

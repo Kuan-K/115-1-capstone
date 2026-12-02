@@ -106,18 +106,21 @@ class SubscriptionSystemTests(unittest.TestCase):
 
     def test_subscription_is_persistent_unique_and_bound_to_streamer(self):
         path = f"/api/streamers/{self.host_id}/subscribe"
+        request = {"request_id": str(uuid4())}
         first = self.viewer_clients[self.viewer_ids[0]].post(
             path,
             headers=AJAX_HEADERS,
+            json=request,
         )
         duplicate = self.viewer_clients[self.viewer_ids[0]].post(
             path,
             headers=AJAX_HEADERS,
+            json=request,
         )
         self.assertEqual(first.status_code, 200, first.text)
         self.assertTrue(first.json()["created"])
         self.assertEqual(duplicate.status_code, 200, duplicate.text)
-        self.assertFalse(duplicate.json()["created"])
+        self.assertTrue(duplicate.json()["duplicate"])
 
         self.assertEqual(
             self.guest_client.post(path, headers=AJAX_HEADERS).status_code,
@@ -127,6 +130,7 @@ class SubscriptionSystemTests(unittest.TestCase):
             self.host_client.post(
                 f"/api/streamers/{self.host_id}/subscribe",
                 headers=AJAX_HEADERS,
+                json={"request_id": str(uuid4())},
             ).status_code,
             409,
         )
@@ -199,7 +203,8 @@ class SubscriptionSystemTests(unittest.TestCase):
 
         with main.get_connection() as conn:
             subscriptions = conn.execute("""
-                SELECT subscriber_user_id, gift_sender_user_id, source
+                SELECT subscriber_user_id, gift_sender_user_id, source,
+                       paid_price, expires_at
                 FROM channel_subscriptions
                 WHERE streamer_user_id = ?
             """, (self.host_id,)).fetchall()
@@ -218,6 +223,12 @@ class SubscriptionSystemTests(unittest.TestCase):
             row["gift_sender_user_id"] == self.sender_id
             for row in subscriptions
         ))
+        self.assertTrue(all(row["paid_price"] == 0 for row in subscriptions))
+        self.assertTrue(all(
+            row["expires_at"] > int(time.time())
+            for row in subscriptions
+        ))
+        self.assertEqual(main.get_wallet_balance(self.sender_id), 100000)
         self.assertEqual(batch_count, 1)
         self.assertEqual(unit_count, 3)
 
@@ -271,6 +282,7 @@ class SubscriptionSystemTests(unittest.TestCase):
             "list_livekit_participant_user_ids",
             new=AsyncMock(return_value=participants),
         ):
+            page_load = self.viewer_clients[self.viewer_ids[3]].get(path)
             not_watching = self.viewer_clients[self.viewer_ids[3]].post(
                 path,
                 headers=AJAX_HEADERS,
@@ -279,12 +291,22 @@ class SubscriptionSystemTests(unittest.TestCase):
                 path,
                 headers=AJAX_HEADERS,
             )
+        self.assertEqual(page_load.status_code, 200, page_load.text)
+        self.assertEqual(page_load.json()["viewer_count"], len(
+            participants - {self.host_id}
+        ))
         self.assertEqual(not_watching.status_code, 409)
         self.assertEqual(already_subscribed.status_code, 200)
         self.assertFalse(already_subscribed.json()["gift_assigned"])
+        with main.get_connection() as conn:
+            self.assertEqual(conn.execute("""
+                SELECT pending_quantity
+                FROM gift_subscription_batches
+            """).fetchone()["pending_quantity"], 3)
 
         for user_id in self.viewer_ids[3:6]:
             participants.add(user_id)
+            balance_before = main.get_wallet_balance(user_id)
             with patch.object(
                 main,
                 "list_livekit_participant_user_ids",
@@ -297,6 +319,13 @@ class SubscriptionSystemTests(unittest.TestCase):
             self.assertEqual(claimed.status_code, 200, claimed.text)
             self.assertTrue(claimed.json()["gift_assigned"])
             self.assertTrue(claimed.json()["is_subscribed"])
+            self.assertEqual(main.get_wallet_balance(user_id), balance_before)
+            subscription = main.get_active_channel_subscription(
+                user_id,
+                self.host_id,
+            )
+            self.assertEqual(subscription["source"], "gift")
+            self.assertEqual(subscription["paid_price"], 0)
 
         with main.get_connection() as conn:
             batch = conn.execute(
