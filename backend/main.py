@@ -30,7 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 from dotenv import load_dotenv
 from livekit import api
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 from pwdlib import PasswordHash
 
 
@@ -45,6 +45,9 @@ load_dotenv(BASE_DIR / ".env")
 SESSION_COOKIE = "capstone_session"
 SESSION_TTL = 7 * 24 * 60 * 60  # 7 days
 LIVEKIT_TOKEN_TTL = timedelta(minutes=10)
+INITIAL_WALLET_BALANCE = 100_000
+MAX_TOPUP_AMOUNT = 1_000_000
+MAX_WALLET_BALANCE = 1_000_000_000_000
 
 password_hasher = PasswordHash.recommended()
 logger = logging.getLogger(__name__)
@@ -141,7 +144,56 @@ def initialize_database():
 
         CREATE INDEX IF NOT EXISTS idx_gift_events_stream_created
             ON gift_events(stream_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS wallets (
+            user_id INTEGER PRIMARY KEY,
+            balance INTEGER NOT NULL
+                CHECK(typeof(balance) = 'integer'
+                      AND balance BETWEEN 0 AND 1000000000000),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (user_id)
+                REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS wallet_transactions (
+            transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            transaction_type TEXT NOT NULL
+                CHECK(transaction_type IN ('topup', 'gift')),
+            amount INTEGER NOT NULL
+                CHECK(typeof(amount) = 'integer' AND amount != 0),
+            balance_after INTEGER NOT NULL
+                CHECK(typeof(balance_after) = 'integer'
+                      AND balance_after BETWEEN 0 AND 1000000000000),
+            idempotency_key TEXT NOT NULL,
+            related_gift_event_id TEXT UNIQUE,
+            created_at TEXT NOT NULL,
+            UNIQUE(user_id, idempotency_key),
+            CHECK(
+                (transaction_type = 'topup' AND amount > 0
+                 AND related_gift_event_id IS NULL)
+                OR
+                (transaction_type = 'gift' AND amount < 0
+                 AND related_gift_event_id IS NOT NULL)
+            ),
+            FOREIGN KEY (user_id)
+                REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (related_gift_event_id)
+                REFERENCES gift_events(event_id) ON DELETE RESTRICT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_wallet_transactions_user_created
+            ON wallet_transactions(user_id, created_at);
         """)
+
+    now = int(time.time())
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT OR IGNORE INTO wallets
+                (user_id, balance, created_at, updated_at)
+            SELECT id, ?, ?, ? FROM users
+        """, (INITIAL_WALLET_BALANCE, now, now))
 
 
 @asynccontextmanager
@@ -171,6 +223,11 @@ class Credentials(BaseModel):
 
 class StreamRoomCreate(BaseModel):
     title: str
+
+
+class WalletTopupRequest(BaseModel):
+    amount: StrictInt = Field(gt=0, le=MAX_TOPUP_AMOUNT)
+    request_id: UUID
 
 
 def require_ajax(request: Request):
@@ -276,6 +333,7 @@ class ConnectionManager:
         self.connections: dict[int, set[WebSocket]] = defaultdict(set)
         self.stream_by_connection: dict[WebSocket, int] = {}
         self.session_by_connection: dict[WebSocket, str] = {}
+        self.user_by_connection: dict[WebSocket, int] = {}
         self.message_times: dict[int, deque[float]] = {}
         self.gift_times: dict[int, deque[float]] = {}
 
@@ -283,16 +341,19 @@ class ConnectionManager:
         self,
         stream_id: int,
         websocket: WebSocket,
-        session_hash: str
+        session_hash: str,
+        user_id: int,
     ):
         await websocket.accept()
         self.connections[stream_id].add(websocket)
         self.stream_by_connection[websocket] = stream_id
         self.session_by_connection[websocket] = session_hash
+        self.user_by_connection[websocket] = user_id
 
     async def disconnect(self, websocket: WebSocket):
         stream_id = self.stream_by_connection.pop(websocket, None)
         self.session_by_connection.pop(websocket, None)
+        self.user_by_connection.pop(websocket, None)
 
         if stream_id is not None:
             stream_connections = self.connections.get(stream_id)
@@ -303,6 +364,17 @@ class ConnectionManager:
 
     async def broadcast(self, stream_id: int, event: dict):
         for websocket in tuple(self.connections.get(stream_id, ())):
+            try:
+                await websocket.send_json(event)
+            except (OSError, RuntimeError, WebSocketDisconnect):
+                await self.disconnect(websocket)
+
+    async def broadcast_user(self, user_id: int, event: dict):
+        for websocket, connected_user_id in tuple(
+            self.user_by_connection.items()
+        ):
+            if connected_user_id != user_id:
+                continue
             try:
                 await websocket.send_json(event)
             except (OSError, RuntimeError, WebSocketDisconnect):
@@ -437,62 +509,231 @@ def create_chat_message(stream_id: int, user_id: int, content: str):
     }
 
 
-def create_gift_event(
-    stream_id: int,
+class WalletOperationError(Exception):
+    pass
+
+
+class WalletIdempotencyConflict(WalletOperationError):
+    pass
+
+
+class WalletNotFound(WalletOperationError):
+    pass
+
+
+class WalletLimitExceeded(WalletOperationError):
+    pass
+
+
+def get_wallet_balance(user_id: int) -> int:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT balance FROM wallets WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
+    if row is None:
+        raise WalletNotFound("Wallet is not initialized")
+    return int(row["balance"])
+
+
+def apply_wallet_topup(
     user_id: int,
-    gift_id: int,
-    request_id: str | None,
-):
-    gift = GIFTS_BY_ID[gift_id]
-    event_id = str(uuid4())
+    amount: int,
+    request_id: str,
+) -> dict:
+    idempotency_key = f"topup:{request_id}"
+    now = int(time.time())
     created_at = datetime.now(timezone.utc).isoformat(
         timespec="milliseconds"
     ).replace("+00:00", "Z")
 
     with get_connection() as conn:
-        cursor = conn.execute("""
-            INSERT INTO gift_events
-                (event_id, stream_id, sender_id, gift_id, request_id, created_at)
-            SELECT ?, ?, ?, ?, ?, ?
-            WHERE EXISTS (
-                SELECT 1 FROM stream_rooms
-                WHERE id = ? AND status = 'live'
-            )
-            ON CONFLICT(stream_id, sender_id, request_id) DO NOTHING
-        """, (
-            event_id,
-            stream_id,
-            user_id,
-            gift_id,
-            request_id,
-            created_at,
-            stream_id,
-        ))
-        if cursor.rowcount == 0:
-            if not room_is_live(stream_id):
-                return None, False
-            existing = conn.execute("""
-                SELECT event_id, stream_id, sender_id, gift_id, created_at
-                FROM gift_events
-                WHERE stream_id = ? AND sender_id = ? AND request_id = ?
-            """, (stream_id, user_id, request_id)).fetchone()
-            if existing is None:
-                return None, False
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("""
+            SELECT transaction_id, transaction_type, amount
+            FROM wallet_transactions
+            WHERE user_id = ? AND idempotency_key = ?
+        """, (user_id, idempotency_key)).fetchone()
+        if existing is not None:
+            if (
+                existing["transaction_type"] != "topup"
+                or existing["amount"] != amount
+            ):
+                raise WalletIdempotencyConflict(
+                    "This request ID was already used for a different top-up"
+                )
+            balance_row = conn.execute(
+                "SELECT balance FROM wallets WHERE user_id = ?",
+                (user_id,)
+            ).fetchone()
+            if balance_row is None:
+                raise WalletNotFound("Wallet is not initialized")
             return {
-                **dict(existing),
-                "gift_name": GIFTS_BY_ID[existing["gift_id"]].name,
-                "gift_icon": GIFTS_BY_ID[existing["gift_id"]].icon,
-            }, False
+                "transaction_id": existing["transaction_id"],
+                "balance": int(balance_row["balance"]),
+                "duplicate": True,
+            }
+
+        updated = conn.execute("""
+            UPDATE wallets
+            SET balance = balance + ?, updated_at = ?
+            WHERE user_id = ? AND balance <= ?
+        """, (
+            amount,
+            now,
+            user_id,
+            MAX_WALLET_BALANCE - amount,
+        ))
+        if updated.rowcount != 1:
+            balance_row = conn.execute(
+                "SELECT balance FROM wallets WHERE user_id = ?",
+                (user_id,)
+            ).fetchone()
+            if balance_row is None:
+                raise WalletNotFound("Wallet is not initialized")
+            raise WalletLimitExceeded("Wallet balance limit exceeded")
+
+        balance = int(conn.execute(
+            "SELECT balance FROM wallets WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()["balance"])
+        transaction = conn.execute("""
+            INSERT INTO wallet_transactions
+                (user_id, transaction_type, amount, balance_after,
+                 idempotency_key, created_at)
+            VALUES (?, 'topup', ?, ?, ?, ?)
+        """, (
+            user_id,
+            amount,
+            balance,
+            idempotency_key,
+            created_at,
+        ))
 
     return {
-        "event_id": event_id,
-        "stream_id": stream_id,
-        "sender_id": user_id,
-        "gift_id": gift_id,
-        "gift_name": gift.name,
-        "gift_icon": gift.icon,
-        "created_at": created_at,
-    }, True
+        "transaction_id": transaction.lastrowid,
+        "balance": balance,
+        "duplicate": False,
+    }
+
+
+def apply_gift_transaction(
+    stream_id: int,
+    user_id: int,
+    gift_id: int,
+    request_id: str | None,
+) -> dict:
+    gift = GIFTS_BY_ID[gift_id]
+    event_id = str(uuid4())
+    created_at = datetime.now(timezone.utc).isoformat(
+        timespec="milliseconds"
+    ).replace("+00:00", "Z")
+    idempotency_key = (
+        f"gift:{stream_id}:{request_id or event_id}"
+    )
+
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        room = conn.execute(
+            "SELECT status FROM stream_rooms WHERE id = ?",
+            (stream_id,)
+        ).fetchone()
+        if room is None or room["status"] != "live":
+            return {"status": "ended"}
+
+        if request_id is not None:
+            existing = conn.execute("""
+                SELECT event_id FROM gift_events
+                WHERE stream_id = ? AND sender_id = ? AND request_id = ?
+            """, (stream_id, user_id, request_id)).fetchone()
+            if existing is not None:
+                balance_row = conn.execute(
+                    "SELECT balance FROM wallets WHERE user_id = ?",
+                    (user_id,)
+                ).fetchone()
+                if balance_row is None:
+                    raise WalletNotFound("Wallet is not initialized")
+                return {
+                    "status": "duplicate",
+                    "event_id": existing["event_id"],
+                    "balance": int(balance_row["balance"]),
+                }
+
+        updated = conn.execute("""
+            UPDATE wallets
+            SET balance = balance - ?, updated_at = ?
+            WHERE user_id = ? AND balance >= ?
+        """, (gift.display_price, int(time.time()), user_id, gift.display_price))
+        if updated.rowcount != 1:
+            balance_row = conn.execute(
+                "SELECT balance FROM wallets WHERE user_id = ?",
+                (user_id,)
+            ).fetchone()
+            if balance_row is None:
+                raise WalletNotFound("Wallet is not initialized")
+            return {
+                "status": "insufficient",
+                "balance": int(balance_row["balance"]),
+            }
+
+        conn.execute("""
+            INSERT INTO gift_events
+                (event_id, stream_id, sender_id, gift_id, request_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (event_id, stream_id, user_id, gift_id, request_id, created_at))
+        balance = int(conn.execute(
+            "SELECT balance FROM wallets WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()["balance"])
+        conn.execute("""
+            INSERT INTO wallet_transactions
+                (user_id, transaction_type, amount, balance_after,
+                 idempotency_key, related_gift_event_id, created_at)
+            VALUES (?, 'gift', ?, ?, ?, ?, ?)
+        """, (
+            user_id,
+            -gift.display_price,
+            balance,
+            idempotency_key,
+            event_id,
+            created_at,
+        ))
+
+    return {
+        "status": "success",
+        "balance": balance,
+        "event": {
+            "event_id": event_id,
+            "stream_id": stream_id,
+            "sender_id": user_id,
+            "gift_id": gift_id,
+            "gift_name": gift.name,
+            "gift_icon": gift.icon,
+            "created_at": created_at,
+        },
+    }
+
+
+def get_stream_leaderboard(stream_id: int) -> list[dict]:
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT u.id AS user_id, u.username,
+                   SUM(-t.amount) AS total_coins
+            FROM wallet_transactions AS t
+            JOIN gift_events AS g
+              ON g.event_id = t.related_gift_event_id
+            JOIN users AS u ON u.id = t.user_id
+            WHERE t.transaction_type = 'gift' AND g.stream_id = ?
+            GROUP BY u.id, u.username
+            ORDER BY total_coins DESC, u.username COLLATE NOCASE ASC, u.id ASC
+            LIMIT 5
+        """, (stream_id,)).fetchall()
+    return [{
+        "rank": rank,
+        "user_id": row["user_id"],
+        "username": row["username"],
+        "total_coins": int(row["total_coins"]),
+    } for rank, row in enumerate(rows, start=1)]
 
 
 def gift_request_exists(stream_id: int, user_id: int, request_id: str):
@@ -552,6 +793,44 @@ def list_gifts(_=Depends(current_user)):
     } for gift in GIFT_CATALOG]
 
 
+@app.get("/api/wallet/balance")
+def wallet_balance_api(user=Depends(current_user)):
+    try:
+        balance = get_wallet_balance(user["id"])
+    except WalletNotFound as error:
+        logger.error("Missing wallet for user_id=%s", user["id"])
+        raise HTTPException(500, "Wallet is not initialized") from error
+    return {"balance": balance}
+
+
+@app.post("/api/wallet/topups")
+async def wallet_topup_api(
+    data: WalletTopupRequest,
+    _=Depends(require_ajax),
+    user=Depends(current_user),
+):
+    try:
+        result = await asyncio.to_thread(
+            apply_wallet_topup,
+            user["id"],
+            data.amount,
+            str(data.request_id),
+        )
+    except WalletIdempotencyConflict as error:
+        raise HTTPException(409, str(error)) from error
+    except WalletNotFound as error:
+        logger.error("Missing wallet for user_id=%s", user["id"])
+        raise HTTPException(500, "Wallet is not initialized") from error
+    except WalletLimitExceeded as error:
+        raise HTTPException(409, "Wallet balance limit exceeded") from error
+
+    await connection_manager.broadcast_user(user["id"], {
+        "type": "wallet.balance",
+        "data": {"balance": result["balance"]},
+    })
+    return result
+
+
 # ========== Register ==========
 
 @app.post("/api/auth/register", status_code=201)
@@ -582,6 +861,12 @@ def register(
                 (username, hashed)
             )
             user_id = cursor.lastrowid
+            now = int(time.time())
+            conn.execute("""
+                INSERT INTO wallets
+                    (user_id, balance, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+            """, (user_id, INITIAL_WALLET_BALANCE, now, now))
 
     except sqlite3.IntegrityError:
         raise HTTPException(
@@ -796,6 +1081,23 @@ def list_stream_messages(
     return [dict(row) for row in reversed(rows)]
 
 
+@app.get("/api/rooms/{room_id}/leaderboard")
+def stream_leaderboard_api(
+    room_id: int,
+    user=Depends(current_user),
+):
+    room = get_stream_room(room_id)
+    is_host = room["host_user_id"] == user["id"]
+    if room["status"] == "ended":
+        raise HTTPException(409, "直播間已結束")
+    if not is_host and room["status"] != "live":
+        raise HTTPException(409, "直播尚未開始")
+    return {
+        "stream_id": room_id,
+        "leaders": get_stream_leaderboard(room_id),
+    }
+
+
 @app.post("/api/rooms/{room_id}/start")
 def start_stream_room(
     room_id: int,
@@ -908,7 +1210,12 @@ async def stream_websocket(websocket: WebSocket, stream_id: int):
         return
 
     session_hash = token_digest(token)
-    await connection_manager.connect(stream_id, websocket, session_hash)
+    await connection_manager.connect(
+        stream_id,
+        websocket,
+        session_hash,
+        user["id"],
+    )
     try:
         while True:
             try:
@@ -1001,7 +1308,8 @@ async def stream_websocket(websocket: WebSocket, stream_id: int):
                         })
                         continue
 
-                    if gift_request_exists(
+                    if await asyncio.to_thread(
+                        gift_request_exists,
                         stream_id,
                         user["id"],
                         request_id,
@@ -1016,26 +1324,51 @@ async def stream_websocket(websocket: WebSocket, stream_id: int):
                     })
                     continue
 
-                gift_event, is_new = create_gift_event(
+                result = await asyncio.to_thread(
+                    apply_gift_transaction,
                     stream_id,
                     user["id"],
                     gift_id,
                     request_id,
                 )
-                if gift_event is None:
+                if result["status"] == "ended":
                     await websocket.close(
                         code=4409,
                         reason="Stream ended"
                     )
                     return
-                if is_new:
-                    await connection_manager.broadcast(stream_id, {
-                        "type": "gift.received",
-                        "data": {
-                            **gift_event,
-                            "sender_name": user["username"],
-                        },
+                if result["status"] == "duplicate":
+                    continue
+                if result["status"] == "insufficient":
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "insufficient_balance",
+                        "message": "Insufficient Balance",
+                        "data": {"balance": result["balance"]},
                     })
+                    continue
+
+                await connection_manager.broadcast(stream_id, {
+                    "type": "gift.received",
+                    "data": {
+                        **result["event"],
+                        "sender_name": user["username"],
+                    },
+                })
+                await connection_manager.broadcast(stream_id, {
+                    "type": "gift.leaderboard",
+                    "data": {
+                        "stream_id": stream_id,
+                        "leaders": await asyncio.to_thread(
+                            get_stream_leaderboard,
+                            stream_id,
+                        ),
+                    },
+                })
+                await connection_manager.broadcast_user(user["id"], {
+                    "type": "wallet.balance",
+                    "data": {"balance": result["balance"]},
+                })
                 continue
 
             if event.get("type") != "chat.send":

@@ -18,9 +18,13 @@ const chatForm = document.getElementById("chatForm");
 const chatInput = document.getElementById("chatInput");
 const chatSendBtn = document.getElementById("chatSendBtn");
 const giftToggleBtn = document.getElementById("giftToggleBtn");
+const accountArea = document.getElementById("accountArea");
 const giftPanel = document.getElementById("giftPanel");
 const giftGrid = document.getElementById("giftGrid");
 const giftOverlay = document.getElementById("giftOverlay");
+const giftLeaderboard = document.getElementById("giftLeaderboard");
+const leaderboardEmpty = document.getElementById("leaderboardEmpty");
+const leaderboardEntries = document.getElementById("leaderboardEntries");
 const streamMain = document.querySelector(".stream-main");
 const streamRoomLayout = document.querySelector(".stream-room-layout");
 
@@ -206,6 +210,49 @@ function renderChatMessage(message) {
     chatMessages.scrollTop = chatMessages.scrollHeight;
 }
 
+function renderLeaderboard(entries) {
+    if (!Array.isArray(entries)) {
+        throw new Error("Invalid leaderboard data.");
+    }
+
+    leaderboardEntries.replaceChildren();
+    leaderboardEmpty.hidden = entries.length > 0;
+    for (const entry of entries) {
+        if (
+            !Number.isSafeInteger(entry.rank)
+            || typeof entry.username !== "string"
+            || !Number.isSafeInteger(entry.total_coins)
+            || entry.total_coins < 0
+        ) {
+            continue;
+        }
+
+        const row = document.createElement("li");
+        row.className = "leaderboard-entry";
+        const rank = document.createElement("span");
+        rank.className = "leaderboard-rank";
+        rank.textContent = String(entry.rank);
+        const username = document.createElement("span");
+        username.className = "leaderboard-username";
+        username.textContent = entry.username;
+        const total = document.createElement("span");
+        total.className = "leaderboard-total";
+        total.textContent = `${new Intl.NumberFormat("en-US")
+            .format(entry.total_coins)} Coins`;
+        row.append(rank, username, total);
+        leaderboardEntries.append(row);
+    }
+    leaderboardEmpty.hidden = leaderboardEntries.childElementCount > 0;
+    giftLeaderboard.hidden = false;
+}
+
+async function loadLeaderboard() {
+    const result = await requestJson(
+        `/api/rooms/${roomId}/leaderboard`
+    );
+    renderLeaderboard(result.leaders);
+}
+
 async function loadChatHistory() {
     try {
         const messages = await requestJson(
@@ -227,6 +274,8 @@ function stopChat(message) {
     streamRoomLayout.classList.remove("gift-panel-open");
     streamMain.classList.remove("gift-panel-open");
     giftOverlayManager.clear();
+    giftLeaderboard.hidden = true;
+    leaderboardEntries.replaceChildren();
     setChatStatus(message, "ended");
     if (chatSocket && chatSocket.readyState < WebSocket.CLOSING) {
         chatSocket.close();
@@ -276,6 +325,9 @@ function connectChat() {
         setChatInputEnabled(true);
         showChatFeedback("");
         loadChatHistory();
+        loadLeaderboard().catch((error) => {
+            showChatFeedback(error.message, true);
+        });
     });
     socket.addEventListener("message", (event) => {
         let payload;
@@ -290,9 +342,20 @@ function connectChat() {
             renderChatMessage(payload);
         } else if (payload.type === "gift.received") {
             giftOverlayManager.enqueue(payload.data);
+        } else if (payload.type === "gift.leaderboard") {
+            if (payload.data?.stream_id === Number(roomId)) {
+                renderLeaderboard(payload.data.leaders);
+            }
+        } else if (payload.type === "wallet.balance") {
+            window.WalletHeader.updateBalance(payload.data?.balance);
         } else if (payload.type === "stream.ended") {
             stopChat("This stream has ended.");
         } else if (payload.type === "error") {
+            if (payload.code === "insufficient_balance") {
+                window.WalletHeader.updateBalance(payload.data?.balance);
+                showChatFeedback("Insufficient Balance", true);
+                return;
+            }
             showChatFeedback(payload.message, true);
         }
     });
@@ -388,6 +451,9 @@ async function markRoomLive() {
     setStatus("Live", "live");
     showMessage("You are live. Share this room with your viewers.");
     setChatStatus("Stream is live. Connecting to chat...", "connecting");
+    loadLeaderboard().catch((error) => {
+        showChatFeedback(error.message, true);
+    });
     connectChat();
 }
 
@@ -458,6 +524,10 @@ async function loadRoom() {
         throw new Error("Invalid room ID");
     }
 
+    const currentUser = await requestJson("/api/auth/me");
+    window.WalletHeader.mount(accountArea, currentUser, () => {
+        window.location.replace("/");
+    });
     roomDetails = await requestJson(`/api/rooms/${roomId}`);
     streamTitle.textContent = roomDetails.title;
     streamHost.textContent = `Streaming by ${roomDetails.host_username}`;
@@ -473,6 +543,7 @@ async function loadRoom() {
     await loadGiftCatalog();
 
     if (roomIsLive) {
+        await loadLeaderboard();
         connectChat();
     } else if (roomDetails.role === "host") {
         setChatStatus("Chat opens when the stream goes live.", "waiting");

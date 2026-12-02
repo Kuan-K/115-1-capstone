@@ -47,11 +47,31 @@ available at <http://127.0.0.1:8000/api/health>.
   existing stream WebSocket. The server validates the session, active stream,
   catalog ID, and rate limit; `request_id` makes retries idempotent.
 - `gift.received` events are persisted in the additive `gift_events` table and
-  broadcast only to that stream. Gift display prices are informational only;
-  this project does not implement balances or payments.
+  broadcast only to that stream. Successful gifts debit the sender's virtual
+  wallet using the server-owned catalog price; insufficient balances are
+  rejected before an event is broadcast.
 - Viewers can open a gift picker beside Send; it appears in a separate right
   column on wide screens and below chat on narrower screens. Stream hosts
   cannot send gifts to their own stream.
 - The shared player overlay has left and right regions with up to five gifts
   each, then a bounded FIFO queue. Each gift shows its icon and sender name,
   remains for five seconds, and fades over 0.4 seconds.
+
+## Virtual wallets and leaderboard
+
+- Each account receives 100,000 demo Coins once. Startup migration uses
+  `INSERT OR IGNORE` to initialize wallets for existing accounts without
+  changing balances on later restarts.
+- `GET /api/wallet/balance` reads the authenticated user's SQLite balance.
+  `POST /api/wallet/topups` accepts a positive integer `amount` up to 1,000,000
+  and a UUID `request_id`; repeated requests with the same ID cannot credit
+  Coins twice. This is demo currency only, with no payment integration.
+- Gift debit, `gift_events`, and the matching `wallet_transactions` ledger row
+  commit in one SQLite `BEGIN IMMEDIATE` transaction. The wallet update is
+  conditional on sufficient funds, and broadcasts only occur after commit.
+- `GET /api/rooms/{stream_id}/leaderboard` returns the top five for that live
+  stream. The leaderboard aggregates successful gift ledger entries, is
+  refreshed after WebSocket reconnects, and is unavailable after the stream
+  ends. Existing free gift events are not retroactively assigned prices.
+- WebSocket `gift.leaderboard` updates are scoped to one stream. Private
+  `wallet.balance` updates are sent only to that user's connected sockets.

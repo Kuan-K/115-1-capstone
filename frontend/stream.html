@@ -5,7 +5,7 @@
     <meta name="viewport"
           content="width=device-width, initial-scale=1.0">
     <title>Live Room | Capstone Live</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=6">
+    <link rel="stylesheet" href="/static/css/style.css?v=8">
 </head>
 <body>
 
@@ -14,7 +14,10 @@
         <span class="brand-mark">●</span>
         Capstone Live
     </a>
-    <a href="/" class="nav-link">Home</a>
+    <nav class="header-right">
+        <a href="/" class="nav-link">Home</a>
+        <div id="accountArea" class="account-area"></div>
+    </nav>
 </header>
 
 <main class="stream-main">
@@ -72,6 +75,14 @@
         </div>
 
         <aside id="chatPanel" class="chat-panel" aria-labelledby="chatTitle">
+            <section id="giftLeaderboard"
+                     class="gift-leaderboard"
+                     aria-labelledby="leaderboardTitle"
+                     hidden>
+                <h2 id="leaderboardTitle">Top Gifters Leaderboard</h2>
+                <p id="leaderboardEmpty" class="leaderboard-empty">No gifts yet</p>
+                <ol id="leaderboardEntries" class="leaderboard-entries"></ol>
+            </section>
             <header class="chat-header">
                 <h2 id="chatTitle">Live Chat</h2>
                 <p id="chatConnectionStatus"
@@ -121,6 +132,7 @@
 
 <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.23.0/dist/livekit-client.umd.min.js"></script>
 <script src="/static/js/gift-overlay.js?v=2"></script>
-<script src="/static/js/stream.js?v=7"></script>
+<script src="/static/js/wallet.js?v=1"></script>
+<script src="/static/js/stream.js?v=8"></script>
 </body>
 </html>

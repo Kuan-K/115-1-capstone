@@ -120,6 +120,55 @@ button { cursor: pointer; }
 
 /* ---- Logged-in avatar, username and logout ---- */
 .user-profile { display: flex; align-items: center; gap: 11px; }
+.wallet-display {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #f5efff;
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.wallet-icon { font-size: 17px; line-height: 1; }
+.wallet-balance { font-variant-numeric: tabular-nums; }
+.wallet-topup {
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  border: 1px solid #a58bf5;
+  border-radius: 50%;
+  background: #333047;
+  color: #fff;
+  font-size: 18px;
+  line-height: 1;
+}
+.wallet-topup:hover { background: var(--primary); }
+.wallet-dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 0;
+  border: 1px solid #55536d;
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+}
+.wallet-dialog::backdrop { background: #080811b8; }
+.wallet-dialog-form { display: flex; flex-direction: column; gap: 12px; padding: 24px; }
+.wallet-dialog-form h2 { margin: 0; font-size: 22px; }
+.wallet-dialog-balance { margin: 0; color: var(--muted); }
+.wallet-dialog-balance strong { color: #fff; font-variant-numeric: tabular-nums; }
+.wallet-dialog-form label { margin-top: 4px; font-size: 14px; font-weight: 700; }
+.wallet-amount-input {
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid #55536d;
+  border-radius: 8px;
+  background: #141524;
+  color: #fff;
+}
+.wallet-topup-hint { color: var(--muted); }
+.wallet-topup-feedback { min-height: 18px; margin: 0; color: #86efac; font-size: 13px; }
+.wallet-topup-feedback.error { color: #fda4af; }
+.wallet-dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
 .username {
   color: #fff;
   font-size: 14px;
@@ -305,6 +354,28 @@ button { cursor: pointer; }
   border-radius: 16px;
   background: var(--surface);
 }
+.gift-leaderboard {
+  flex: 0 0 auto;
+  max-height: 205px;
+  overflow-y: auto;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--border);
+  background: #1a1b2b;
+}
+.gift-leaderboard h2 { margin: 0 0 8px; color: #d3c3ff; font-size: 15px; }
+.leaderboard-empty { margin: 0; color: var(--muted); font-size: 13px; }
+.leaderboard-entries { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.leaderboard-entry {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12px;
+}
+.leaderboard-rank { color: #b9a1ff; font-weight: 700; }
+.leaderboard-username { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.leaderboard-total { color: #e6dcff; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .chat-header { padding: 18px 18px 12px; border-bottom: 1px solid var(--border); }
 .chat-header h2 { margin: 0 0 7px; font-size: 19px; }
 .chat-connection-status { margin: 0; color: var(--muted); font-size: 12px; }
@@ -552,10 +623,13 @@ button { cursor: pointer; }
   .stream-main.gift-panel-open { width: min(1180px, 100%); }
 }
 @media (max-width: 550px) {
-  .site-header { min-height: 74px; padding: 12px 14px; gap: 8px; }
+  .site-header { min-height: 74px; padding: 12px 14px; gap: 8px; flex-wrap: wrap; }
   .brand { font-size: 17px; gap: 6px; }
-  .header-right { gap: 10px; }
+  .header-right { gap: 10px; margin-left: auto; max-width: 100%; }
   .account-area { gap: 7px; }
+  .wallet-display { gap: 4px; font-size: 12px; }
+  .wallet-icon { font-size: 15px; }
+  .wallet-topup { width: 22px; height: 22px; font-size: 16px; }
   .account-area > .nav-link { min-width: 0; padding: 9px 10px; }
   .btn-small { padding: 9px 10px; }
   .username { max-width: 70px; }
@@ -569,4 +643,10 @@ button { cursor: pointer; }
   .room-form-row { flex-direction: column; }
   .stream-main { padding: 30px 16px 50px; }
   .site-footer { flex-wrap: wrap; }
+}
+@media (max-width: 380px) {
+  .header-right > .nav-link { display: none; }
+  .user-profile { gap: 6px; }
+  .username { max-width: 48px; }
+  .account-area .btn-small { padding: 7px 8px; }
 }

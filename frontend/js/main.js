@@ -23,6 +23,7 @@ function createLink(text, href, className) {
 // ========== Guest Header ==========
 
 function showGuestHeader() {
+    window.WalletHeader.unmount();
     const loginLink = createLink(
         "Login", "/login", "nav-link"
     );
@@ -37,27 +38,10 @@ function showGuestHeader() {
 // ========== Logged-in Header ==========
 
 function showUserHeader(user) {
-    const profile = document.createElement("div");
-    profile.className = "user-profile";
-
-    // Default circular avatar
-    const avatar = document.createElement("span");
-    avatar.className = "avatar";
-    avatar.setAttribute("aria-hidden", "true");
-
-    // Username returned by FastAPI
-    const username = document.createElement("span");
-    username.className = "username";
-    username.textContent = user.username;
-
-    profile.append(avatar, username);
-
-    const logoutBtn = document.createElement("button");
-    logoutBtn.className = "btn btn-outline btn-small";
-    logoutBtn.textContent = "Logout";
-    logoutBtn.addEventListener("click", logout);
-
-    accountArea.replaceChildren(profile, logoutBtn);
+    window.WalletHeader.mount(accountArea, user, () => {
+        currentUser = null;
+        showGuestHeader();
+    });
 }
 
 // ========== Check Login ==========
@@ -136,30 +120,6 @@ async function loadLiveRooms() {
         }
     } catch (error) {
         roomsMessage.textContent = error.message;
-    }
-}
-
-// ========== Logout ==========
-
-async function logout() {
-    try {
-        const response = await fetch("/api/auth/logout", {
-            method: "POST",
-            headers: {
-                "X-Requested-With": "XMLHttpRequest"
-            },
-            credentials: "same-origin"
-        });
-
-        if (!response.ok) {
-            throw new Error("Logout failed");
-        }
-
-        currentUser = null;
-        showGuestHeader();
-
-    } catch (error) {
-        alert("Unable to logout. Please try again.");
     }
 }
 

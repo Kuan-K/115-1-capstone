@@ -34,6 +34,7 @@ class GiftSystemTests(unittest.TestCase):
         main.connection_manager.connections.clear()
         main.connection_manager.stream_by_connection.clear()
         main.connection_manager.session_by_connection.clear()
+        main.connection_manager.user_by_connection.clear()
         with main.get_connection() as conn:
             self.host_id = conn.execute(
                 "INSERT INTO users (username, password_hash) VALUES (?, ?)",
@@ -63,6 +64,7 @@ class GiftSystemTests(unittest.TestCase):
                 VALUES (?, ?, ?, 'created', ?)
             """, ("gift-created", "Not live yet", self.host_id, int(time.time()))).lastrowid
 
+        main.initialize_database()
         self.host_token = self.create_session(self.host_id)
         self.viewer_token = self.create_session(self.viewer_id)
         self.other_token = self.create_session(self.other_id)
@@ -143,6 +145,9 @@ class GiftSystemTests(unittest.TestCase):
             self.assertEqual(host_event["data"]["gift_icon"], "🌹")
             self.assertEqual(host_event["data"]["stream_id"], self.live_stream_id)
             self.assertTrue(host_event["data"]["event_id"])
+            self.assertEqual(host.receive_json()["type"], "gift.leaderboard")
+            self.assertEqual(viewer.receive_json()["type"], "gift.leaderboard")
+            self.assertEqual(viewer.receive_json()["type"], "wallet.balance")
 
             other.send_json({
                 "type": "gift.send",
@@ -151,6 +156,8 @@ class GiftSystemTests(unittest.TestCase):
             other_event = other.receive_json()
             self.assertEqual(other_event["type"], "gift.received")
             self.assertEqual(other_event["data"]["stream_id"], self.other_stream_id)
+            self.assertEqual(other.receive_json()["type"], "gift.leaderboard")
+            self.assertEqual(other.receive_json()["type"], "wallet.balance")
             with main.get_connection() as conn:
                 count = conn.execute(
                     "SELECT COUNT(*) FROM gift_events WHERE stream_id = ?",
@@ -191,6 +198,8 @@ class GiftSystemTests(unittest.TestCase):
         with self.websocket(self.viewer_token, self.live_stream_id) as socket:
             socket.send_json({"type": "gift.send", "data": {"gift_id": 1}})
             self.assertEqual(socket.receive_json()["type"], "gift.received")
+            self.assertEqual(socket.receive_json()["type"], "gift.leaderboard")
+            self.assertEqual(socket.receive_json()["type"], "wallet.balance")
             socket.send_json({"type": "gift.send", "data": {"gift_id": 2}})
             self.assertEqual(socket.receive_json()["code"], "rate_limited")
 
