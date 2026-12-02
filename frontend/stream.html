@@ -5,7 +5,7 @@
     <meta name="viewport"
           content="width=device-width, initial-scale=1.0">
     <title>Live Room | Capstone Live</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=8">
+    <link rel="stylesheet" href="/static/css/style.css?v=9">
 </head>
 <body>
 
@@ -51,6 +51,35 @@
                class="stream-message"
                role="status"
                aria-live="polite"></p>
+
+            <section id="streamerInfoBar"
+                     class="streamer-information-bar"
+                     aria-label="Streamer information">
+                <div class="streamer-identity">
+                    <span class="avatar streamer-avatar"
+                          aria-hidden="true"></span>
+                    <div class="streamer-identity-details">
+                        <strong id="streamerUsername">Loading streamer...</strong>
+                        <div class="streamer-subscription-actions">
+                            <button id="subscribeBtn"
+                                    class="btn btn-primary"
+                                    type="button"
+                                    hidden>Subscribe</button>
+                            <button id="giftSubsBtn"
+                                    class="btn btn-outline"
+                                    type="button"
+                                    hidden>Gift Subs</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="streamer-live-metrics">
+                    <span id="viewerCount" class="stream-metric">0 Viewers</span>
+                    <span id="liveDuration" class="stream-metric">00:00:00</span>
+                    <button id="shareStreamBtn"
+                            class="btn btn-outline"
+                            type="button">Share</button>
+                </div>
+            </section>
 
             <div class="stream-controls">
                 <button id="connectBtn" class="btn btn-primary" type="button" disabled>
@@ -127,12 +156,50 @@
         </aside>
     </section>
 
+    <dialog id="giftSubsDialog" class="gift-subs-dialog">
+        <form id="giftSubsForm" class="gift-subs-form">
+            <h2>Gift Subscriptions</h2>
+            <p class="gift-subs-streamer">
+                To <strong id="giftSubsStreamer">streamer</strong>
+            </p>
+            <label for="giftSubsQuantity">Number of Subscriptions</label>
+            <input id="giftSubsQuantity"
+                   class="gift-subs-quantity"
+                   name="quantity"
+                   type="number"
+                   min="1"
+                   max="20"
+                   step="1"
+                   value="1"
+                   required>
+            <p id="giftSubsFeedback"
+               class="gift-subs-feedback"
+               role="status"
+               aria-live="polite"></p>
+            <dl id="giftSubsResult"
+                class="gift-subs-result"
+                hidden>
+                <div><dt>Total Gifted</dt><dd id="giftSubsTotal">0</dd></div>
+                <div><dt>Assigned Immediately</dt><dd id="giftSubsAssigned">0</dd></div>
+                <div><dt>Pending Gifts</dt><dd id="giftSubsPending">0</dd></div>
+            </dl>
+            <div class="gift-subs-actions">
+                <button id="confirmGiftSubsBtn"
+                        class="btn btn-primary"
+                        type="submit">Confirm</button>
+                <button id="cancelGiftSubsBtn"
+                        class="btn btn-outline"
+                        type="button">Cancel</button>
+            </div>
+        </form>
+    </dialog>
+
     <a class="stream-back" href="/">Back to Capstone Live</a>
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.23.0/dist/livekit-client.umd.min.js"></script>
 <script src="/static/js/gift-overlay.js?v=2"></script>
 <script src="/static/js/wallet.js?v=1"></script>
-<script src="/static/js/stream.js?v=8"></script>
+<script src="/static/js/stream.js?v=9"></script>
 </body>
 </html>

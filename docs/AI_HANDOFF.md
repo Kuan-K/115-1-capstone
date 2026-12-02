@@ -52,6 +52,41 @@
 - The backend rejects gifts sent by the host of the current stream; the host
   still receives viewers' gift events and animations.
 
+## Channel subscriptions and gift subscriptions
+
+- Startup creates additive `channel_subscriptions`,
+  `gift_subscription_batches`, and `gift_subscription_units` tables. A
+  subscription is permanent in this phase and keyed by subscriber and streamer
+  user IDs, independent of the current `stream_rooms.id`. The composite
+  primary key prevents duplicate active subscriptions.
+- `POST /api/streamers/{streamer_user_id}/subscribe` derives the subscriber
+  from the session, rejects self-subscriptions, and returns the persisted
+  status. `GET /api/rooms/{stream_id}` includes `is_subscribed`,
+  `started_at`, and server time so a room refresh restores state and duration.
+- Gift subscription requests accept a positive quantity up to
+  `MAX_GIFT_SUBS_PER_REQUEST` (default 20, configurable from 1 to 20 in the
+  environment) and a UUID request ID. A unique sender/request constraint makes
+  retries idempotent. Batch creation and pending assignment use
+  `BEGIN IMMEDIATE`; unit IDs define FIFO order and the subscription key
+  prevents overlapping gifts or self/gift duplicates.
+- `POST /api/rooms/{stream_id}/gift-subscriptions` obtains candidates from the
+  LiveKit RoomService participant list, then checks accounts and existing
+  subscriptions inside the write transaction. The sender and streamer are
+  excluded. Assigned users receive `subscription.updated`; the sender and
+  current room receive `gift_subscriptions.completed`.
+- `GET /api/rooms/{stream_id}/presence` reads the server-side LiveKit
+  participant list for the distinct viewer count. `POST` additionally checks
+  that the authenticated user is actually a participant before attempting one
+  FIFO pending assignment. The existing chat WebSocket is intentionally not
+  treated as proof of watching; the frontend refreshes metrics on LiveKit
+  participant events and every 15 seconds while connected. The viewer count
+  is ephemeral and scoped by stream ID.
+- The stream information bar uses the existing generated round avatar, the
+  backend's `started_at`, and a share URL made only from the current origin and
+  `/stream/{room_id}` path. No access token or session data is shared.
+- Gift subscriptions are simulated: they have no price, expiration, renewal,
+  wallet debit, badge, or subscriber-only chat behavior.
+
 ## Validation
 
 Run backend tests from the repository root:

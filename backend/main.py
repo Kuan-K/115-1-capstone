@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import sqlite3
@@ -48,6 +49,18 @@ LIVEKIT_TOKEN_TTL = timedelta(minutes=10)
 INITIAL_WALLET_BALANCE = 100_000
 MAX_TOPUP_AMOUNT = 1_000_000
 MAX_WALLET_BALANCE = 1_000_000_000_000
+try:
+    MAX_GIFT_SUBS_PER_REQUEST = int(
+        os.getenv("MAX_GIFT_SUBS_PER_REQUEST", "20")
+    )
+except ValueError as error:
+    raise RuntimeError(
+        "MAX_GIFT_SUBS_PER_REQUEST must be an integer from 1 to 20"
+    ) from error
+if not 1 <= MAX_GIFT_SUBS_PER_REQUEST <= 20:
+    raise RuntimeError(
+        "MAX_GIFT_SUBS_PER_REQUEST must be an integer from 1 to 20"
+    )
 
 password_hasher = PasswordHash.recommended()
 logger = logging.getLogger(__name__)
@@ -112,6 +125,99 @@ def initialize_database():
 
         CREATE INDEX IF NOT EXISTS idx_stream_rooms_host_user_id
             ON stream_rooms(host_user_id);
+
+        CREATE TABLE IF NOT EXISTS channel_subscriptions (
+            subscriber_user_id INTEGER NOT NULL,
+            streamer_user_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active'
+                CHECK(status = 'active'),
+            source TEXT NOT NULL
+                CHECK(source IN ('self', 'gift')),
+            gift_sender_user_id INTEGER,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (subscriber_user_id, streamer_user_id),
+            CHECK(
+                (source = 'self' AND gift_sender_user_id IS NULL)
+                OR
+                (source = 'gift' AND gift_sender_user_id IS NOT NULL)
+            ),
+            FOREIGN KEY (subscriber_user_id)
+                REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (streamer_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT,
+            FOREIGN KEY (gift_sender_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_channel_subscriptions_streamer
+            ON channel_subscriptions(streamer_user_id, status);
+
+        CREATE TABLE IF NOT EXISTS gift_subscription_batches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender_user_id INTEGER NOT NULL,
+            streamer_user_id INTEGER NOT NULL,
+            request_id TEXT NOT NULL,
+            requested_quantity INTEGER NOT NULL
+                CHECK(typeof(requested_quantity) = 'integer'
+                      AND requested_quantity BETWEEN 1 AND 20),
+            assigned_quantity INTEGER NOT NULL DEFAULT 0
+                CHECK(typeof(assigned_quantity) = 'integer'
+                      AND assigned_quantity >= 0),
+            pending_quantity INTEGER NOT NULL DEFAULT 0
+                CHECK(typeof(pending_quantity) = 'integer'
+                      AND pending_quantity >= 0),
+            assigned_immediately INTEGER NOT NULL DEFAULT 0
+                CHECK(typeof(assigned_immediately) = 'integer'
+                      AND assigned_immediately >= 0),
+            created_at INTEGER NOT NULL,
+            UNIQUE(sender_user_id, request_id),
+            CHECK(
+                assigned_quantity + pending_quantity = requested_quantity
+            ),
+            CHECK(assigned_immediately <= assigned_quantity),
+            UNIQUE(id, streamer_user_id),
+            FOREIGN KEY (sender_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT,
+            FOREIGN KEY (streamer_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS gift_subscription_units (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id INTEGER NOT NULL,
+            streamer_user_id INTEGER NOT NULL,
+            status TEXT NOT NULL
+                CHECK(status IN ('pending', 'assigned')),
+            recipient_user_id INTEGER,
+            created_at INTEGER NOT NULL,
+            assigned_at INTEGER,
+            CHECK(
+                (status = 'pending'
+                 AND recipient_user_id IS NULL
+                 AND assigned_at IS NULL)
+                OR
+                (status = 'assigned'
+                 AND recipient_user_id IS NOT NULL
+                 AND assigned_at IS NOT NULL)
+            ),
+            UNIQUE(streamer_user_id, recipient_user_id),
+            FOREIGN KEY (batch_id)
+                REFERENCES gift_subscription_batches(id) ON DELETE RESTRICT,
+            FOREIGN KEY (batch_id, streamer_user_id)
+                REFERENCES gift_subscription_batches(id, streamer_user_id)
+                ON DELETE RESTRICT,
+            FOREIGN KEY (streamer_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT,
+            FOREIGN KEY (recipient_user_id)
+                REFERENCES users(id) ON DELETE RESTRICT,
+            FOREIGN KEY (recipient_user_id, streamer_user_id)
+                REFERENCES channel_subscriptions(
+                    subscriber_user_id, streamer_user_id
+                ) ON DELETE RESTRICT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_gift_subscription_units_pending
+            ON gift_subscription_units(streamer_user_id, status, id);
 
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -230,6 +336,14 @@ class WalletTopupRequest(BaseModel):
     request_id: UUID
 
 
+class GiftSubscriptionRequest(BaseModel):
+    quantity: StrictInt = Field(
+        ge=1,
+        le=MAX_GIFT_SUBS_PER_REQUEST,
+    )
+    request_id: UUID
+
+
 def require_ajax(request: Request):
     # Basic protection for same-origin browser form requests.
     if request.headers.get("X-Requested-With") != "XMLHttpRequest":
@@ -314,6 +428,370 @@ def get_stream_room(room_id: int):
     return row
 
 
+def is_channel_subscribed(subscriber_user_id: int, streamer_user_id: int):
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT 1
+            FROM channel_subscriptions
+            WHERE subscriber_user_id = ?
+              AND streamer_user_id = ?
+              AND status = 'active'
+        """, (subscriber_user_id, streamer_user_id)).fetchone()
+    return row is not None
+
+
+def _gift_batch_summary(row):
+    return {
+        "batch_id": row["id"],
+        "total_gifted": row["requested_quantity"],
+        "assigned_immediately": row["assigned_immediately"],
+        "assigned_total": row["assigned_quantity"],
+        "pending_gifts": row["pending_quantity"],
+    }
+
+
+def get_gift_subscription_batch(
+    sender_user_id: int,
+    streamer_user_id: int,
+    request_id: str,
+    quantity: int,
+):
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT *
+            FROM gift_subscription_batches
+            WHERE sender_user_id = ? AND request_id = ?
+        """, (sender_user_id, request_id)).fetchone()
+
+    if row is None:
+        return None
+    if (
+        row["streamer_user_id"] != streamer_user_id
+        or row["requested_quantity"] != quantity
+    ):
+        raise GiftSubscriptionIdempotencyConflict
+    return _gift_batch_summary(row)
+
+
+class GiftSubscriptionIdempotencyConflict(Exception):
+    pass
+
+
+class GiftSubscriptionStreamEnded(Exception):
+    pass
+
+
+def create_gift_subscription_batch(
+    stream_id: int,
+    sender_user_id: int,
+    quantity: int,
+    request_id: str,
+    participant_user_ids: set[int],
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("""
+            SELECT *
+            FROM gift_subscription_batches
+            WHERE sender_user_id = ? AND request_id = ?
+        """, (sender_user_id, request_id)).fetchone()
+        if existing is not None:
+            if (
+                existing["streamer_user_id"] != _streamer_for_room(
+                    conn, stream_id
+                )
+                or existing["requested_quantity"] != quantity
+            ):
+                raise GiftSubscriptionIdempotencyConflict
+            return {
+                **_gift_batch_summary(existing),
+                "assigned_user_ids": [],
+                "duplicate": True,
+            }
+
+        room = conn.execute("""
+            SELECT host_user_id
+            FROM stream_rooms
+            WHERE id = ? AND status = 'live'
+        """, (stream_id,)).fetchone()
+        if room is None:
+            raise GiftSubscriptionStreamEnded
+        streamer_user_id = room["host_user_id"]
+
+        candidate_ids = {
+            user_id for user_id in participant_user_ids
+            if user_id not in (sender_user_id, streamer_user_id)
+        }
+        if candidate_ids:
+            placeholders = ",".join("?" for _ in candidate_ids)
+            valid_users = {
+                row["id"]
+                for row in conn.execute(
+                    f"SELECT id FROM users WHERE id IN ({placeholders})",
+                    tuple(candidate_ids),
+                ).fetchall()
+            }
+            subscribed_users = {
+                row["subscriber_user_id"]
+                for row in conn.execute("""
+                    SELECT subscriber_user_id
+                    FROM channel_subscriptions
+                    WHERE streamer_user_id = ? AND status = 'active'
+                """, (streamer_user_id,)).fetchall()
+            }
+            eligible_user_ids = list(
+                valid_users - subscribed_users
+            )
+        else:
+            eligible_user_ids = []
+
+        selected_user_ids = random.SystemRandom().sample(
+            eligible_user_ids,
+            min(quantity, len(eligible_user_ids)),
+        )
+        created_at = int(time.time())
+        batch_id = conn.execute("""
+            INSERT INTO gift_subscription_batches (
+                sender_user_id, streamer_user_id, request_id,
+                requested_quantity, pending_quantity, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (
+            sender_user_id,
+            streamer_user_id,
+            request_id,
+            quantity,
+            quantity,
+            created_at,
+        )).lastrowid
+
+        assigned_user_ids = []
+        for recipient_user_id in selected_user_ids:
+            cursor = conn.execute("""
+                INSERT INTO channel_subscriptions (
+                    subscriber_user_id, streamer_user_id, status, source,
+                    gift_sender_user_id, created_at
+                )
+                VALUES (?, ?, 'active', 'gift', ?, ?)
+                ON CONFLICT(subscriber_user_id, streamer_user_id) DO NOTHING
+            """, (
+                recipient_user_id,
+                streamer_user_id,
+                sender_user_id,
+                created_at,
+            ))
+            if cursor.rowcount == 0:
+                continue
+            conn.execute("""
+                INSERT INTO gift_subscription_units (
+                    batch_id, streamer_user_id, status,
+                    recipient_user_id, created_at, assigned_at
+                )
+                VALUES (?, ?, 'assigned', ?, ?, ?)
+            """, (
+                batch_id,
+                streamer_user_id,
+                recipient_user_id,
+                created_at,
+                created_at,
+            ))
+            assigned_user_ids.append(recipient_user_id)
+
+        pending_quantity = quantity - len(assigned_user_ids)
+        conn.executemany("""
+            INSERT INTO gift_subscription_units (
+                batch_id, streamer_user_id, status, created_at
+            )
+            VALUES (?, ?, 'pending', ?)
+        """, [
+            (batch_id, streamer_user_id, created_at)
+            for _ in range(pending_quantity)
+        ])
+        conn.execute("""
+            UPDATE gift_subscription_batches
+            SET assigned_quantity = ?,
+                pending_quantity = ?,
+                assigned_immediately = ?
+            WHERE id = ?
+        """, (
+            len(assigned_user_ids),
+            pending_quantity,
+            len(assigned_user_ids),
+            batch_id,
+        ))
+        batch = conn.execute("""
+            SELECT *
+            FROM gift_subscription_batches
+            WHERE id = ?
+        """, (batch_id,)).fetchone()
+
+    return {
+        **_gift_batch_summary(batch),
+        "assigned_user_ids": assigned_user_ids,
+        "duplicate": False,
+    }
+
+
+def _streamer_for_room(conn, stream_id: int):
+    row = conn.execute(
+        "SELECT host_user_id FROM stream_rooms WHERE id = ?",
+        (stream_id,),
+    ).fetchone()
+    return row["host_user_id"] if row is not None else None
+
+
+def assign_pending_gift_subscription(
+    stream_id: int,
+    recipient_user_id: int,
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        room = conn.execute("""
+            SELECT host_user_id
+            FROM stream_rooms
+            WHERE id = ? AND status = 'live'
+        """, (stream_id,)).fetchone()
+        if room is None:
+            raise GiftSubscriptionStreamEnded
+        streamer_user_id = room["host_user_id"]
+
+        if recipient_user_id == streamer_user_id:
+            return None
+        already_subscribed = conn.execute("""
+            SELECT 1
+            FROM channel_subscriptions
+            WHERE subscriber_user_id = ?
+              AND streamer_user_id = ?
+              AND status = 'active'
+        """, (recipient_user_id, streamer_user_id)).fetchone()
+        if already_subscribed is not None:
+            return None
+
+        unit = conn.execute("""
+            SELECT units.id, units.batch_id, batches.sender_user_id
+            FROM gift_subscription_units AS units
+            JOIN gift_subscription_batches AS batches
+              ON batches.id = units.batch_id
+            WHERE units.streamer_user_id = ?
+              AND units.status = 'pending'
+              AND batches.sender_user_id != ?
+            ORDER BY units.id
+            LIMIT 1
+        """, (streamer_user_id, recipient_user_id)).fetchone()
+        if unit is None:
+            return None
+
+        assigned_at = int(time.time())
+        cursor = conn.execute("""
+            INSERT INTO channel_subscriptions (
+                subscriber_user_id, streamer_user_id, status, source,
+                gift_sender_user_id, created_at
+            )
+            VALUES (?, ?, 'active', 'gift', ?, ?)
+            ON CONFLICT(subscriber_user_id, streamer_user_id) DO NOTHING
+        """, (
+            recipient_user_id,
+            streamer_user_id,
+            unit["sender_user_id"],
+            assigned_at,
+        ))
+        if cursor.rowcount == 0:
+            return None
+
+        updated_unit = conn.execute("""
+            UPDATE gift_subscription_units
+            SET status = 'assigned',
+                recipient_user_id = ?,
+                assigned_at = ?
+            WHERE id = ? AND status = 'pending'
+        """, (recipient_user_id, assigned_at, unit["id"]))
+        if updated_unit.rowcount == 0:
+            raise RuntimeError("Pending gift unit was concurrently claimed")
+
+        batch_update = conn.execute("""
+            UPDATE gift_subscription_batches
+            SET assigned_quantity = assigned_quantity + 1,
+                pending_quantity = pending_quantity - 1
+            WHERE id = ? AND pending_quantity > 0
+        """, (unit["batch_id"],))
+        if batch_update.rowcount == 0:
+            raise RuntimeError("Pending gift batch has no remaining units")
+        batch = conn.execute("""
+            SELECT requested_quantity, assigned_quantity,
+                   pending_quantity, assigned_immediately
+            FROM gift_subscription_batches
+            WHERE id = ?
+        """, (unit["batch_id"],)).fetchone()
+
+    return {
+        "batch_id": unit["batch_id"],
+        "sender_user_id": unit["sender_user_id"],
+        "recipient_user_id": recipient_user_id,
+        "streamer_user_id": streamer_user_id,
+        "assigned_at": assigned_at,
+        "total_gifted": batch["requested_quantity"],
+        "assigned_total": batch["assigned_quantity"],
+        "assigned_immediately": batch["assigned_immediately"],
+        "pending_gifts": batch["pending_quantity"],
+    }
+
+
+async def list_livekit_participant_user_ids(room_name: str):
+    server_url = os.getenv("LIVEKIT_URL")
+    api_key = os.getenv("LIVEKIT_API_KEY")
+    api_secret = os.getenv("LIVEKIT_API_SECRET")
+    if not server_url or not api_key or not api_secret:
+        raise HTTPException(503, "LiveKit 尚未完成伺服器端設定")
+
+    livekit_api = api.LiveKitAPI(server_url, api_key, api_secret)
+    try:
+        response = await livekit_api.room.list_participants(
+            api.ListParticipantsRequest(room=room_name)
+        )
+    finally:
+        await livekit_api.aclose()
+
+    return {
+        int(participant.identity)
+        for participant in response.participants
+        if participant.identity.isdecimal()
+    }
+
+
+async def publish_viewer_count(stream_id: int, viewer_count: int):
+    if connection_manager.viewer_counts.get(stream_id) == viewer_count:
+        return
+    connection_manager.viewer_counts[stream_id] = viewer_count
+    await connection_manager.broadcast(stream_id, {
+        "type": "viewer.count",
+        "data": {
+            "stream_id": stream_id,
+            "viewer_count": viewer_count,
+        },
+    })
+
+
+async def publish_subscription_update(
+    streamer_user_id: int,
+    subscriber_user_id: int,
+    source: str,
+    stream_id: int | None,
+):
+    event = {
+        "type": "subscription.updated",
+        "data": {
+            "streamer_id": streamer_user_id,
+            "subscriber_id": subscriber_user_id,
+            "is_subscribed": True,
+            "source": source,
+        },
+    }
+    await connection_manager.broadcast_user(subscriber_user_id, event)
+    await connection_manager.broadcast_user(streamer_user_id, event)
+    if stream_id is not None:
+        await connection_manager.broadcast(stream_id, event)
+
+
 def current_user(request: Request):
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
@@ -336,6 +814,7 @@ class ConnectionManager:
         self.user_by_connection: dict[WebSocket, int] = {}
         self.message_times: dict[int, deque[float]] = {}
         self.gift_times: dict[int, deque[float]] = {}
+        self.viewer_counts: dict[int, int] = {}
 
     async def connect(
         self,
@@ -429,6 +908,7 @@ class ConnectionManager:
             "type": "stream.ended",
             "stream_id": stream_id,
         })
+        self.viewer_counts.pop(stream_id, None)
         for websocket in tuple(self.connections.get(stream_id, ())):
             try:
                 await websocket.close(
@@ -1018,7 +1498,7 @@ def stream_room_details(
     with get_connection() as conn:
         row = conn.execute("""
             SELECT r.id, r.title, r.host_user_id, u.username AS host_username,
-                   r.status, r.created_at
+                   r.status, r.created_at, r.started_at
             FROM stream_rooms AS r
             JOIN users AS u ON u.id = r.host_user_id
             WHERE r.id = ?
@@ -1036,6 +1516,246 @@ def stream_room_details(
     return {
         **dict(row),
         "role": "host" if is_host else "viewer",
+        "is_subscribed": is_channel_subscribed(
+            user["id"],
+            row["host_user_id"],
+        ),
+        "server_now": int(time.time()),
+        "max_gift_subscriptions_per_request": MAX_GIFT_SUBS_PER_REQUEST,
+    }
+
+
+@app.post("/api/streamers/{streamer_user_id}/subscribe")
+async def subscribe_to_streamer(
+    streamer_user_id: int,
+    _=Depends(require_ajax),
+    user=Depends(current_user),
+):
+    if streamer_user_id == user["id"]:
+        raise HTTPException(409, "不能訂閱自己的頻道")
+
+    created_at = int(time.time())
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        streamer = conn.execute(
+            "SELECT id FROM users WHERE id = ?",
+            (streamer_user_id,),
+        ).fetchone()
+        if streamer is None:
+            raise HTTPException(404, "找不到主播")
+        cursor = conn.execute("""
+            INSERT INTO channel_subscriptions (
+                subscriber_user_id, streamer_user_id, status,
+                source, gift_sender_user_id, created_at
+            )
+            VALUES (?, ?, 'active', 'self', NULL, ?)
+            ON CONFLICT(subscriber_user_id, streamer_user_id) DO NOTHING
+        """, (user["id"], streamer_user_id, created_at))
+        subscription = conn.execute("""
+            SELECT source
+            FROM channel_subscriptions
+            WHERE subscriber_user_id = ? AND streamer_user_id = ?
+        """, (user["id"], streamer_user_id)).fetchone()
+        created = cursor.rowcount == 1
+        live_stream_ids = [
+            row["id"]
+            for row in conn.execute("""
+                SELECT id
+                FROM stream_rooms
+                WHERE host_user_id = ? AND status = 'live'
+            """, (streamer_user_id,)).fetchall()
+        ]
+
+    if created:
+        for stream_id in live_stream_ids:
+            await publish_subscription_update(
+                streamer_user_id,
+                user["id"],
+                subscription["source"],
+                stream_id,
+            )
+
+    return {
+        "streamer_id": streamer_user_id,
+        "is_subscribed": True,
+        "created": created,
+        "source": subscription["source"],
+    }
+
+
+@app.get("/api/rooms/{room_id}/presence")
+async def stream_presence(
+    room_id: int,
+    user=Depends(current_user),
+):
+    room = get_stream_room(room_id)
+    if room["status"] != "live":
+        raise HTTPException(409, "直播尚未開始或已結束")
+
+    participant_user_ids = await list_livekit_participant_user_ids(
+        room["livekit_room_name"]
+    )
+    viewer_count = len(participant_user_ids - {room["host_user_id"]})
+    await publish_viewer_count(room_id, viewer_count)
+    return {
+        "stream_id": room_id,
+        "viewer_count": viewer_count,
+        "is_subscribed": is_channel_subscribed(
+            user["id"],
+            room["host_user_id"],
+        ),
+        "server_now": int(time.time()),
+    }
+
+
+@app.post("/api/rooms/{room_id}/presence")
+async def confirm_stream_presence(
+    room_id: int,
+    _=Depends(require_ajax),
+    user=Depends(current_user),
+):
+    room = get_stream_room(room_id)
+    if room["status"] != "live":
+        raise HTTPException(409, "直播尚未開始或已結束")
+
+    participant_user_ids = await list_livekit_participant_user_ids(
+        room["livekit_room_name"]
+    )
+    if (
+        user["id"] != room["host_user_id"]
+        and user["id"] not in participant_user_ids
+    ):
+        raise HTTPException(409, "請先連線至直播間再領取贈訂")
+
+    assigned_gift = None
+    if user["id"] != room["host_user_id"]:
+        try:
+            assigned_gift = await asyncio.to_thread(
+                assign_pending_gift_subscription,
+                room_id,
+                user["id"],
+            )
+        except GiftSubscriptionStreamEnded as error:
+            raise HTTPException(409, "直播已結束") from error
+
+    viewer_count = len(participant_user_ids - {room["host_user_id"]})
+    await publish_viewer_count(room_id, viewer_count)
+    is_subscribed = is_channel_subscribed(
+        user["id"],
+        room["host_user_id"],
+    )
+    if assigned_gift is not None:
+        await publish_subscription_update(
+            room["host_user_id"],
+            user["id"],
+            "gift",
+            room_id,
+        )
+        await connection_manager.broadcast_user(
+            assigned_gift["sender_user_id"],
+            {
+                "type": "gift_subscriptions.pending_assigned",
+                "data": {
+                    "batch_id": assigned_gift["batch_id"],
+                    "total_gifted": assigned_gift["total_gifted"],
+                    "assigned_total": assigned_gift["assigned_total"],
+                    "assigned_immediately": assigned_gift[
+                        "assigned_immediately"
+                    ],
+                    "pending_gifts": assigned_gift["pending_gifts"],
+                    "sender_user_id": assigned_gift["sender_user_id"],
+                    "streamer_id": room["host_user_id"],
+                    "recipient_user_id": user["id"],
+                },
+            },
+        )
+    return {
+        "stream_id": room_id,
+        "viewer_count": viewer_count,
+        "is_subscribed": is_subscribed,
+        "gift_assigned": assigned_gift is not None,
+        "server_now": int(time.time()),
+    }
+
+
+@app.post("/api/rooms/{room_id}/gift-subscriptions")
+async def gift_subscriptions(
+    room_id: int,
+    data: GiftSubscriptionRequest,
+    _=Depends(require_ajax),
+    user=Depends(current_user),
+):
+    room = get_stream_room(room_id)
+    streamer_user_id = room["host_user_id"]
+    if user["id"] == streamer_user_id:
+        raise HTTPException(409, "主播不能贈送自己的頻道訂閱")
+
+    request_id = str(data.request_id)
+    try:
+        previous = get_gift_subscription_batch(
+            user["id"],
+            streamer_user_id,
+            request_id,
+            data.quantity,
+        )
+    except GiftSubscriptionIdempotencyConflict as error:
+        raise HTTPException(
+            409,
+            "此贈訂請求 ID 已用於不同的主播或數量",
+        ) from error
+    if previous is not None:
+        return previous
+    if room["status"] != "live":
+        raise HTTPException(409, "直播尚未開始或已結束")
+
+    participant_user_ids = await list_livekit_participant_user_ids(
+        room["livekit_room_name"]
+    )
+    try:
+        result = await asyncio.to_thread(
+            create_gift_subscription_batch,
+            room_id,
+            user["id"],
+            data.quantity,
+            request_id,
+            participant_user_ids,
+        )
+    except GiftSubscriptionIdempotencyConflict as error:
+        raise HTTPException(
+            409,
+            "此贈訂請求 ID 已用於不同的主播或數量",
+        ) from error
+    except GiftSubscriptionStreamEnded as error:
+        raise HTTPException(409, "直播已結束") from error
+
+    if not result["duplicate"]:
+        for recipient_user_id in result["assigned_user_ids"]:
+            await publish_subscription_update(
+                streamer_user_id,
+                recipient_user_id,
+                "gift",
+                room_id,
+            )
+        summary = {
+            key: value
+            for key, value in result.items()
+            if key not in ("assigned_user_ids", "duplicate")
+        }
+        event = {
+            "type": "gift_subscriptions.completed",
+            "data": {
+                **summary,
+                "streamer_id": streamer_user_id,
+                "sender_user_id": user["id"],
+            },
+        }
+        await connection_manager.broadcast_user(user["id"], event)
+        await connection_manager.broadcast(room_id, event)
+
+    return {
+        key: value
+        for key, value in result.items()
+        if key not in ("assigned_user_ids", "duplicate")
     }
 
 
@@ -1133,7 +1853,13 @@ def start_stream_room(
                         "已結束的直播間不能重新開始"
                     )
 
-    return {"id": room_id, "status": "live"}
+    updated_room = get_stream_room(room_id)
+    return {
+        "id": room_id,
+        "status": "live",
+        "started_at": updated_room["started_at"],
+        "server_now": int(time.time()),
+    }
 
 
 @app.post("/api/rooms/{room_id}/token")

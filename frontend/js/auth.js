@@ -2,6 +2,19 @@
 const form = document.querySelector("form[data-mode]");
 const feedback = document.getElementById("feedback");
 
+function getLoginReturnPath() {
+    const requestedPath = new URLSearchParams(window.location.search).get("next");
+    if (!requestedPath || !requestedPath.startsWith("/")) {
+        return "/";
+    }
+
+    const destination = new URL(requestedPath, window.location.origin);
+    if (destination.origin !== window.location.origin) {
+        return "/";
+    }
+    return `${destination.pathname}${destination.search}${destination.hash}`;
+}
+
 async function sendAuthRequest(path, username, password) {
     const response = await fetch(path, {
         method: "POST",
@@ -72,8 +85,7 @@ if (form) {
                     password
                 );
 
-                // Login succeeded.
-                window.location.replace("/");
+                window.location.replace(getLoginReturnPath());
             }
 
         } catch (error) {

@@ -27,9 +27,27 @@ const leaderboardEmpty = document.getElementById("leaderboardEmpty");
 const leaderboardEntries = document.getElementById("leaderboardEntries");
 const streamMain = document.querySelector(".stream-main");
 const streamRoomLayout = document.querySelector(".stream-room-layout");
+const streamerUsername = document.getElementById("streamerUsername");
+const viewerCount = document.getElementById("viewerCount");
+const liveDuration = document.getElementById("liveDuration");
+const subscribeBtn = document.getElementById("subscribeBtn");
+const giftSubsBtn = document.getElementById("giftSubsBtn");
+const shareStreamBtn = document.getElementById("shareStreamBtn");
+const giftSubsDialog = document.getElementById("giftSubsDialog");
+const giftSubsForm = document.getElementById("giftSubsForm");
+const giftSubsStreamer = document.getElementById("giftSubsStreamer");
+const giftSubsQuantity = document.getElementById("giftSubsQuantity");
+const giftSubsFeedback = document.getElementById("giftSubsFeedback");
+const giftSubsResult = document.getElementById("giftSubsResult");
+const giftSubsTotal = document.getElementById("giftSubsTotal");
+const giftSubsAssigned = document.getElementById("giftSubsAssigned");
+const giftSubsPending = document.getElementById("giftSubsPending");
+const confirmGiftSubsBtn = document.getElementById("confirmGiftSubsBtn");
+const cancelGiftSubsBtn = document.getElementById("cancelGiftSubsBtn");
 
 let room = null;
 let roomDetails = null;
+let currentUser = null;
 let cameraEnabled = false;
 let microphoneEnabled = false;
 let screenShareEnabled = false;
@@ -42,6 +60,11 @@ let chatReconnectAttempts = 0;
 let chatStopped = false;
 const chatMessageIds = new Set();
 let giftCatalog = [];
+let durationTimer = null;
+let presenceTimer = null;
+let serverTimeOffsetMs = 0;
+let giftSubsRequestId = null;
+let giftSubsBatchId = null;
 
 async function requestJson(path, options = {}) {
     const response = await fetch(path, {
@@ -52,7 +75,12 @@ async function requestJson(path, options = {}) {
 
     if (!response.ok) {
         if (response.status === 401) {
-            window.location.replace("/login");
+            const returnTo = window.location.pathname.startsWith("/stream/")
+                ? window.location.pathname
+                : "/";
+            window.location.replace(
+                `/login?next=${encodeURIComponent(returnTo)}`
+            );
         }
         throw new Error(
             typeof data.detail === "string"
@@ -62,6 +90,251 @@ async function requestJson(path, options = {}) {
     }
 
     return data;
+}
+
+function setSubscriptionState(isSubscribed) {
+    roomDetails.is_subscribed = isSubscribed;
+    subscribeBtn.textContent = isSubscribed ? "Subscribed" : "Subscribe";
+    subscribeBtn.disabled = isSubscribed;
+}
+
+function renderViewerCount(count) {
+    if (!Number.isSafeInteger(count) || count < 0) {
+        return;
+    }
+    viewerCount.textContent = `${count} Viewers`;
+}
+
+function updateServerClock(serverNow) {
+    if (Number.isFinite(serverNow)) {
+        serverTimeOffsetMs = serverNow * 1000 - Date.now();
+    }
+}
+
+function renderLiveDuration() {
+    const startedAt = roomDetails?.started_at;
+    if (!roomIsLive || !Number.isFinite(startedAt)) {
+        return;
+    }
+
+    const elapsedSeconds = Math.max(
+        0,
+        Math.floor(
+            (Date.now() + serverTimeOffsetMs - startedAt * 1000) / 1000
+        )
+    );
+    const hours = Math.floor(elapsedSeconds / 3600);
+    const minutes = Math.floor((elapsedSeconds % 3600) / 60);
+    const seconds = elapsedSeconds % 60;
+    liveDuration.textContent = [hours, minutes, seconds]
+        .map((value) => String(value).padStart(2, "0"))
+        .join(":");
+}
+
+function startDurationClock() {
+    clearInterval(durationTimer);
+    renderLiveDuration();
+    if (roomIsLive && Number.isFinite(roomDetails?.started_at)) {
+        durationTimer = window.setInterval(renderLiveDuration, 1000);
+    }
+}
+
+function stopPresenceHeartbeat() {
+    clearInterval(presenceTimer);
+    presenceTimer = null;
+}
+
+function startPresenceHeartbeat() {
+    stopPresenceHeartbeat();
+    presenceTimer = window.setInterval(() => {
+        if (!roomIsLive || !roomConnected) {
+            return;
+        }
+        refreshViewerMetrics().catch((error) => {
+            showMessage(error.message, true);
+        });
+    }, 15000);
+}
+
+async function refreshViewerMetrics(confirmPresence = false) {
+    if (!roomIsLive) {
+        return;
+    }
+
+    const options = confirmPresence
+        ? {
+            method: "POST",
+            headers: {
+                "X-Requested-With": "XMLHttpRequest"
+            }
+        }
+        : {};
+    const result = await requestJson(
+        `/api/rooms/${roomId}/presence`,
+        options
+    );
+    renderViewerCount(result.viewer_count);
+    updateServerClock(result.server_now);
+    renderLiveDuration();
+    if (result.is_subscribed) {
+        setSubscriptionState(true);
+    }
+}
+
+function makeRequestId() {
+    if (window.crypto?.randomUUID) {
+        return window.crypto.randomUUID();
+    }
+    if (!window.crypto?.getRandomValues) {
+        throw new Error("Secure random IDs are not available in this browser.");
+    }
+    const bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"));
+    return [
+        hex.slice(0, 4).join(""),
+        hex.slice(4, 6).join(""),
+        hex.slice(6, 8).join(""),
+        hex.slice(8, 10).join(""),
+        hex.slice(10).join("")
+    ].join("-");
+}
+
+function renderGiftSubscriptionResult(result) {
+    giftSubsBatchId = result.batch_id;
+    giftSubsTotal.textContent = String(result.total_gifted);
+    giftSubsAssigned.textContent = String(result.assigned_immediately);
+    giftSubsPending.textContent = String(result.pending_gifts);
+    giftSubsResult.hidden = false;
+}
+
+function resetGiftSubsDialog(clearBatch = true) {
+    giftSubsRequestId = null;
+    if (clearBatch) {
+        giftSubsBatchId = null;
+    }
+    giftSubsQuantity.disabled = false;
+    giftSubsQuantity.value = "1";
+    giftSubsFeedback.textContent = "";
+    giftSubsFeedback.classList.remove("error");
+    giftSubsResult.hidden = true;
+    confirmGiftSubsBtn.disabled = false;
+    confirmGiftSubsBtn.textContent = "Confirm";
+}
+
+async function subscribeToStreamer() {
+    subscribeBtn.disabled = true;
+    try {
+        const result = await requestJson(
+            `/api/streamers/${roomDetails.host_user_id}/subscribe`,
+            {
+                method: "POST",
+                headers: {
+                    "X-Requested-With": "XMLHttpRequest"
+                }
+            }
+        );
+        setSubscriptionState(result.is_subscribed);
+    } catch (error) {
+        subscribeBtn.disabled = false;
+        showMessage(error.message, true);
+    }
+}
+
+function openGiftSubsDialog() {
+    resetGiftSubsDialog();
+    giftSubsStreamer.textContent = roomDetails.host_username;
+    giftSubsQuantity.max = String(
+        roomDetails.max_gift_subscriptions_per_request
+    );
+    giftSubsDialog.showModal();
+}
+
+async function sendGiftSubscriptions(event) {
+    event.preventDefault();
+    const quantity = Number(giftSubsQuantity.value);
+    const maximum = Number(giftSubsQuantity.max);
+    if (
+        !Number.isInteger(quantity)
+        || quantity < 1
+        || quantity > maximum
+    ) {
+        giftSubsFeedback.textContent = `Enter a whole number from 1 to ${maximum}.`;
+        giftSubsFeedback.classList.add("error");
+        return;
+    }
+
+    if (!giftSubsRequestId) {
+        try {
+            giftSubsRequestId = makeRequestId();
+        } catch (error) {
+            giftSubsFeedback.textContent = error.message;
+            giftSubsFeedback.classList.add("error");
+            return;
+        }
+    }
+
+    giftSubsQuantity.disabled = true;
+    confirmGiftSubsBtn.disabled = true;
+    giftSubsFeedback.textContent = "";
+    giftSubsFeedback.classList.remove("error");
+    try {
+        const result = await requestJson(
+            `/api/rooms/${roomId}/gift-subscriptions`,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Requested-With": "XMLHttpRequest"
+                },
+                body: JSON.stringify({
+                    quantity,
+                    request_id: giftSubsRequestId
+                })
+            }
+        );
+        renderGiftSubscriptionResult(result);
+        giftSubsFeedback.textContent = "Gift subscriptions sent.";
+        confirmGiftSubsBtn.textContent = "Gift Sent";
+    } catch (error) {
+        giftSubsFeedback.textContent = error.message;
+        giftSubsFeedback.classList.add("error");
+        confirmGiftSubsBtn.disabled = false;
+    }
+}
+
+async function shareStreamLink() {
+    const shareUrl = `${window.location.origin}${window.location.pathname}`;
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(shareUrl);
+        } else {
+            const temporaryInput = document.createElement("textarea");
+            temporaryInput.value = shareUrl;
+            temporaryInput.setAttribute("readonly", "");
+            temporaryInput.style.position = "fixed";
+            temporaryInput.style.opacity = "0";
+            document.body.append(temporaryInput);
+            let copied;
+            try {
+                temporaryInput.select();
+                copied = document.execCommand("copy");
+            } finally {
+                temporaryInput.remove();
+            }
+            if (!copied) {
+                throw new Error("Clipboard access is unavailable.");
+            }
+        }
+        shareStreamBtn.textContent = "Link Copied!";
+        window.setTimeout(() => {
+            shareStreamBtn.textContent = "Share";
+        }, 2000);
+    } catch (error) {
+        showMessage(`Unable to copy stream link: ${error.message}`, true);
+    }
 }
 
 function setStatus(message, state) {
@@ -283,6 +556,15 @@ function stopChat(message) {
     chatSocket = null;
 }
 
+function markStreamEnded() {
+    roomIsLive = false;
+    clearInterval(durationTimer);
+    durationTimer = null;
+    stopPresenceHeartbeat();
+    setStatus("Ended", "ended");
+    stopChat("This stream has ended.");
+}
+
 function scheduleChatReconnect() {
     if (chatStopped || !roomIsLive || chatReconnectTimer) {
         return;
@@ -325,6 +607,13 @@ function connectChat() {
         setChatInputEnabled(true);
         showChatFeedback("");
         loadChatHistory();
+        const confirmPresence = (
+            roomConnected
+            && roomDetails?.role === "viewer"
+        );
+        refreshViewerMetrics(confirmPresence).catch((error) => {
+            showMessage(error.message, true);
+        });
         loadLeaderboard().catch((error) => {
             showChatFeedback(error.message, true);
         });
@@ -348,8 +637,43 @@ function connectChat() {
             }
         } else if (payload.type === "wallet.balance") {
             window.WalletHeader.updateBalance(payload.data?.balance);
+        } else if (payload.type === "viewer.count") {
+            if (payload.data?.stream_id === Number(roomId)) {
+                renderViewerCount(payload.data.viewer_count);
+            }
+        } else if (payload.type === "subscription.updated") {
+            if (
+                payload.data?.streamer_id === roomDetails?.host_user_id
+                && payload.data?.subscriber_id === currentUser?.id
+                && payload.data?.is_subscribed === true
+            ) {
+                setSubscriptionState(true);
+            }
+        } else if (payload.type === "gift_subscriptions.completed") {
+            if (payload.data?.sender_user_id === currentUser?.id) {
+                renderGiftSubscriptionResult(payload.data);
+                giftSubsFeedback.textContent = "Gift subscriptions sent.";
+                giftSubsFeedback.classList.remove("error");
+                if (!giftSubsDialog.open) {
+                    showChatFeedback("Gift subscriptions sent.");
+                }
+            }
+        } else if (payload.type === "gift_subscriptions.pending_assigned") {
+            if (
+                payload.data?.sender_user_id === currentUser?.id
+                && payload.data?.batch_id === giftSubsBatchId
+            ) {
+                giftSubsPending.textContent = String(
+                    payload.data.pending_gifts
+                );
+                if (!giftSubsDialog.open) {
+                    showChatFeedback(
+                        `${payload.data.pending_gifts} pending gifts remain.`
+                    );
+                }
+            }
         } else if (payload.type === "stream.ended") {
-            stopChat("This stream has ended.");
+            markStreamEnded();
         } else if (payload.type === "error") {
             if (payload.code === "insufficient_balance") {
                 window.WalletHeader.updateBalance(payload.data?.balance);
@@ -368,11 +692,16 @@ function connectChat() {
             chatStopped = true;
             clearTimeout(chatReconnectTimer);
             setChatStatus("Session expired. Redirecting to login...", "ended");
-            window.location.replace("/login");
+            const returnTo = window.location.pathname.startsWith("/stream/")
+                ? window.location.pathname
+                : "/";
+            window.location.replace(
+                `/login?next=${encodeURIComponent(returnTo)}`
+            );
             return;
         }
         if (event.code === 4409) {
-            stopChat("This stream has ended.");
+            markStreamEnded();
             return;
         }
         scheduleChatReconnect();
@@ -440,15 +769,24 @@ async function markRoomLive() {
         return;
     }
 
-    await requestJson(`/api/rooms/${roomId}/start`, {
+    const started = await requestJson(`/api/rooms/${roomId}/start`, {
         method: "POST",
         headers: {
             "X-Requested-With": "XMLHttpRequest"
         }
     });
+    roomDetails.started_at = started.started_at;
+    updateServerClock(started.server_now);
     roomIsLive = true;
     endStreamBtn.hidden = false;
     setStatus("Live", "live");
+    startDurationClock();
+    refreshViewerMetrics().catch((error) => {
+        showMessage(error.message, true);
+    });
+    if (roomConnected) {
+        startPresenceHeartbeat();
+    }
     showMessage("You are live. Share this room with your viewers.");
     setChatStatus("Stream is live. Connecting to chat...", "connecting");
     loadLeaderboard().catch((error) => {
@@ -463,6 +801,16 @@ function updateVideoPlaceholder() {
 
 function setupRoomEvents() {
     room
+        .on(LivekitClient.RoomEvent.ParticipantConnected, () => {
+            refreshViewerMetrics().catch((error) => {
+                showMessage(error.message, true);
+            });
+        })
+        .on(LivekitClient.RoomEvent.ParticipantDisconnected, () => {
+            refreshViewerMetrics().catch((error) => {
+                showMessage(error.message, true);
+            });
+        })
         .on(LivekitClient.RoomEvent.TrackSubscribed, (track, publication, participant) => {
             attachTrack(track, participant);
         })
@@ -502,6 +850,7 @@ function setupRoomEvents() {
         })
         .on(LivekitClient.RoomEvent.Disconnected, () => {
             roomConnected = false;
+            stopPresenceHeartbeat();
             if (!endingRoom) {
                 setStatus("Disconnected", "disconnected");
                 connectBtn.hidden = false;
@@ -524,17 +873,29 @@ async function loadRoom() {
         throw new Error("Invalid room ID");
     }
 
-    const currentUser = await requestJson("/api/auth/me");
+    currentUser = await requestJson("/api/auth/me");
     window.WalletHeader.mount(accountArea, currentUser, () => {
         window.location.replace("/");
     });
     roomDetails = await requestJson(`/api/rooms/${roomId}`);
     streamTitle.textContent = roomDetails.title;
     streamHost.textContent = `Streaming by ${roomDetails.host_username}`;
+    streamerUsername.textContent = roomDetails.host_username;
     streamRole.textContent = roomDetails.role === "host"
         ? "YOU ARE THE HOST"
         : "LIVE STREAM";
     roomIsLive = roomDetails.status === "live";
+    subscribeBtn.hidden = roomDetails.role === "host";
+    giftSubsBtn.hidden = roomDetails.role === "host" || !roomIsLive;
+    giftSubsQuantity.max = String(
+        roomDetails.max_gift_subscriptions_per_request
+    );
+    setSubscriptionState(roomDetails.is_subscribed);
+    updateServerClock(roomDetails.server_now);
+    startDurationClock();
+    if (roomIsLive) {
+        setStatus("Live", "live");
+    }
     connectBtn.textContent = roomDetails.role === "host"
         ? "Connect as host"
         : "Join stream";
@@ -543,6 +904,9 @@ async function loadRoom() {
     await loadGiftCatalog();
 
     if (roomIsLive) {
+        refreshViewerMetrics().catch((error) => {
+            showMessage(error.message, true);
+        });
         await loadLeaderboard();
         connectChat();
     } else if (roomDetails.role === "host") {
@@ -585,9 +949,9 @@ async function connectToRoom() {
         setupRoomEvents();
         setStatus("Connecting...", "connecting");
         await room.connect(credentials.server_url, credentials.token);
+        roomConnected = true;
 
         if (credentials.role === "host") {
-            roomConnected = true;
             screenShareBtn.hidden = false;
             cameraBtn.hidden = false;
             microphoneBtn.hidden = false;
@@ -598,6 +962,10 @@ async function connectToRoom() {
             );
         } else {
             setStatus("Live", "live");
+            startPresenceHeartbeat();
+            refreshViewerMetrics(true).catch((error) => {
+                showMessage(error.message, true);
+            });
         }
 
         connectBtn.hidden = true;
@@ -729,6 +1097,9 @@ async function endStream(message = "Your stream has ended.") {
         room = null;
         roomConnected = false;
         roomIsLive = false;
+        clearInterval(durationTimer);
+        durationTimer = null;
+        stopPresenceHeartbeat();
         stopChat("This stream has ended.");
         setStatus("Ended", "ended");
         showMessage(message);
@@ -759,6 +1130,14 @@ microphoneBtn.addEventListener("click", () => {
 });
 endStreamBtn.addEventListener("click", () => endStream());
 chatForm.addEventListener("submit", sendChatMessage);
+subscribeBtn.addEventListener("click", subscribeToStreamer);
+giftSubsBtn.addEventListener("click", openGiftSubsDialog);
+giftSubsForm.addEventListener("submit", sendGiftSubscriptions);
+cancelGiftSubsBtn.addEventListener("click", () => giftSubsDialog.close());
+giftSubsDialog.addEventListener("close", () => {
+    resetGiftSubsDialog(false);
+});
+shareStreamBtn.addEventListener("click", shareStreamLink);
 giftToggleBtn.addEventListener("click", () => {
     const expanded = giftToggleBtn.getAttribute("aria-expanded") === "true";
     giftPanel.hidden = expanded;
@@ -769,6 +1148,8 @@ giftToggleBtn.addEventListener("click", () => {
 window.addEventListener("pagehide", () => {
     chatStopped = true;
     clearTimeout(chatReconnectTimer);
+    clearInterval(durationTimer);
+    stopPresenceHeartbeat();
     chatSocket?.close();
     giftOverlayManager.destroy();
 });

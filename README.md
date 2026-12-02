@@ -75,3 +75,25 @@ available at <http://127.0.0.1:8000/api/health>.
   ends. Existing free gift events are not retroactively assigned prices.
 - WebSocket `gift.leaderboard` updates are scoped to one stream. Private
   `wallet.balance` updates are sent only to that user's connected sockets.
+
+## Channel subscriptions and gifted subscriptions
+
+- `channel_subscriptions` stores permanent, active relationships by subscriber
+  and streamer user IDs. Startup adds subscription tables and indexes without
+  rebuilding or changing existing account, room, chat, gift, or wallet tables.
+- `POST /api/streamers/{streamer_user_id}/subscribe` uses the session identity,
+  rejects self-subscriptions, and is unique per subscriber/streamer pair.
+  `GET /api/rooms/{stream_id}` returns the current user's subscription state,
+  including after a streamer starts a later room.
+- `POST /api/rooms/{stream_id}/gift-subscriptions` accepts a quantity and UUID
+  request ID. It creates durable FIFO gift units, randomly assigns eligible
+  LiveKit participants, and keeps any remainder pending for that streamer.
+  Gifts have no price and do not debit the virtual wallet.
+- `GET`/`POST /api/rooms/{stream_id}/presence` query the LiveKit server-side
+  participant list for viewer counts; the POST also verifies the current
+  viewer before assigning one pending gift. The browser does not submit a
+  viewer list. Counts are refreshed on LiveKit participant events and by a
+  15-second heartbeat while connected.
+- `MAX_GIFT_SUBS_PER_REQUEST` is configurable from 1 to 20 (default 20).
+  Subscription state and gift units are sent over the existing stream
+  WebSocket; no new socket server is introduced.
